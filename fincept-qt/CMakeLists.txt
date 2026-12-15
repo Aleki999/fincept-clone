@@ -1483,6 +1483,7 @@ set(SERVICE_SOURCES
     src/services/maritime/GeocodingService.cpp
     src/services/ai_quant_lab/AIQuantLabService.cpp
     src/services/backtesting/BacktestingService.cpp
+    src/services/quant_studio/QuantStudioClient.cpp
     src/services/backtesting/BacktestBrokerData.cpp
     src/services/backtesting/BacktestRunStore.cpp
     src/services/backtesting/BacktestRunProtocol.cpp
@@ -2311,6 +2312,10 @@ set(SCREEN_SOURCES
     src/screens/backtesting/BtPerformanceView.cpp
     src/screens/backtesting/BtRiskView.cpp
     src/screens/backtesting/BtTradesView.cpp
+    src/screens/quant_studio/QuantStudioScreen.cpp
+    src/screens/quant_studio/QuantStudioScreen_Run.cpp
+    src/screens/quant_studio/QsCodeEditor.cpp
+    src/screens/quant_studio/QsChart.cpp
     src/screens/backtesting/BtExposureView.cpp
     src/screens/backtesting/BtCostsView.cpp
     src/screens/backtesting/BtAssumptionsView.cpp
@@ -2729,6 +2734,10 @@ set_source_files_properties(
     src/screens/backtesting/BtPerformanceView.cpp
     src/screens/backtesting/BtRiskView.cpp
     src/screens/backtesting/BtTradesView.cpp
+    src/screens/quant_studio/QuantStudioScreen.cpp
+    src/screens/quant_studio/QuantStudioScreen_Run.cpp
+    src/screens/quant_studio/QsCodeEditor.cpp
+    src/screens/quant_studio/QsChart.cpp
     src/screens/backtesting/BtExposureView.cpp
     src/screens/backtesting/BtCostsView.cpp
     src/screens/backtesting/BtAssumptionsView.cpp

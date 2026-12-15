@@ -31,6 +31,7 @@ const QList<CredDef> CRED_KEYS = {
     {"ALPHA_VANTAGE_API_KEY", "Alpha Vantage"},
     {"POLYGON_API_KEY", "Polygon.io"},
     {"DATABENTO_API_KEY", "Databento"},
+    {"LSE_API_KEY", "LSE Data (London Strategic Edge)"},
     {"FRED_API_KEY", "FRED (Federal Reserve)"},
     {"NEWSAPI_KEY", "NewsAPI"},
     {"BINANCE_API_KEY", "Binance API Key"},

@@ -61,6 +61,7 @@ QString DockScreenRouter::title_for_id(const QString& id) {
         {"equity_trading", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Equity Trading")},
         {"algo_trading", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Algo Trading")},
         {"backtesting", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Backtesting")},
+        {"quant_studio", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Quant Studio")},
         {"portfolio", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Portfolio")},
         {"watchlist", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Watchlist")},
         {"news", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "News")},

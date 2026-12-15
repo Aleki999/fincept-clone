@@ -109,7 +109,7 @@ def _clip(df: pd.DataFrame, start: Optional[str], end: Optional[str]) -> pd.Data
 # ── sources ──────────────────────────────────────────────────────────────────
 
 def synthetic(symbol: str, timeframe: str = "1d", start: Optional[str] = None,
-              end: Optional[str] = None, bars: int = 1000, seed: Optional[int] = None) -> pd.DataFrame:
+              end: Optional[str] = None, bars: int = 1000, seed: Optional[int] = None, **_) -> pd.DataFrame:
     """Deterministic geometric random walk with regime-switching drift.
 
     The same symbol always produces the same series (seeded from its name), so

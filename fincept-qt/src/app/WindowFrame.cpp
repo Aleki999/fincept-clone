@@ -1018,7 +1018,7 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
                 // Geopolitics
                 {"perspective_geopolitics", {"geopolitics", "maritime", "relationship_map", "news"}},
                 // AI & Quant
-                {"perspective_quant", {"ai_quant_lab", "quantlib", "backtesting", "markets"}},
+                {"perspective_quant", {"quant_studio", "ai_quant_lab", "quantlib", "backtesting", "markets"}},
                 {"perspective_ai", {"ai_chat", "agent_config"}}, // agent_workbench merged into agent_config
                 // Tools
                 {"perspective_tools", {"code_editor", "node_editor"}},

@@ -228,7 +228,7 @@ class Strategy:
         else:
             func_c = func
             label = name or getattr(func, "__name__", "ind")
-            spec = _ind.REGISTRY.get(label.lower())
+            spec = next((sp for sp in _ind.REGISTRY.values() if sp.func is func), None)
             default_overlay = spec.overlay if spec else False
         out = func_c(*args, **kw)
         n = len(self.data)

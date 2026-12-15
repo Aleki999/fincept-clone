@@ -32,6 +32,7 @@
 #include "screens/auth/PricingScreen.h"
 #include "screens/auth/RegisterScreen.h"
 #include "screens/backtesting/BacktestingScreen.h"
+#include "screens/quant_studio/QuantStudioScreen.h"
 #include "screens/calendars/CalendarsScreen.h"
 #include "screens/chat_mode/ChatModeScreen.h"
 #include "screens/code_editor/CodeEditorScreen.h"
@@ -253,6 +254,7 @@ void WindowFrame::setup_dock_screens() {
     dock_router_->register_factory("portfolio", [](QWidget* parent) { return new screens::PortfolioScreen(parent); });
     dock_router_->register_factory("ai_chat", [](QWidget* parent) { return new screens::AiChatScreen(parent); });
     dock_router_->register_factory("backtesting", [](QWidget* parent) { return new screens::BacktestingScreen(parent); });
+    dock_router_->register_factory("quant_studio", [](QWidget* parent) { return new screens::QuantStudioScreen(parent); });
     dock_router_->register_factory("algo_trading", [](QWidget* parent) { return new screens::AlgoTradingScreen(parent); });
     dock_router_->register_factory("node_editor", [](QWidget* parent) { return new workflow::NodeEditorScreen(parent); });
     dock_router_->register_factory("code_editor", [](QWidget* parent) { return new screens::CodeEditorScreen(parent); });

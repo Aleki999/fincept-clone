@@ -318,3 +318,29 @@ def test_cli_live_streams_events(tmp_path):
     events = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
     kinds = [e["type"] for e in events]
     assert kinds.count("bar") == 15 and kinds[-1] == "stopped"
+
+
+def test_cli_inspect(tmp_path):
+    out = json.loads(_cli({"cmd": "inspect", "code": SMA}, tmp_path).stdout)
+    assert out["ok"] and out["strategy"] == "X" and out["params"] == {"fast": 10, "slow": 30}
+
+
+def test_named_builtin_keeps_overlay_flag():
+    class Named(Strategy):
+        def init(self):
+            self.I(ta.sma, self.data.close, 3, name="fast_ma")
+            self.I(ta.rsi, self.data.close, 3, name="my_rsi")
+
+    res = run_backtest(frame(list(range(1, 30))), Named, None, NO_COST)
+    flags = {name: overlay for name, _, overlay in res.engine.strategy._declared}
+    assert flags == {"fast_ma": True, "my_rsi": False}
+
+
+def test_traceback_quotes_the_code_that_ran(tmp_path):
+    f = tmp_path / "s.py"
+    f.write_text("saved on disk\n")
+    code = SMA.replace("self.buy()", "self.buy(undefined_name)")
+    p = _cli({"cmd": "backtest", "code": code, "filename": str(f),
+              "data": {"source": "synthetic", "symbol": "TB"}}, tmp_path)
+    out = json.loads(p.stdout)
+    assert not out["ok"] and "undefined_name" in out["traceback"]

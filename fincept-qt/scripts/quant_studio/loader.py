@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import linecache
 import types
 from pathlib import Path
 from typing import Optional, Type
@@ -29,6 +30,8 @@ class StrategyLoadError(Exception):
 
 def load_strategy(code: str, class_name: Optional[str] = None, filename: str = "<strategy>") -> Type[Strategy]:
     ensure_user_indicators()
+    # tracebacks should quote the code that ran (the editor's, possibly unsaved), not the file on disk
+    linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
     mod = types.ModuleType("qs_strategy")
     mod.__file__ = filename
     try:

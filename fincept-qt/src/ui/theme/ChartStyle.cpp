@@ -275,12 +275,14 @@ QString compact_number(double v, int decimals) {
     const QLocale loc;
     const double a = std::abs(v);
     struct Scale {
+        double from; // smallest magnitude that takes this suffix
         double div;
         const char* suffix;
     };
-    static const Scale kScales[] = {{1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e4, "K"}};
+    // "K" starts at 10 000 (so 1 234 stays readable) but is still thousands.
+    static const Scale kScales[] = {{1e12, 1e12, "T"}, {1e9, 1e9, "B"}, {1e6, 1e6, "M"}, {1e4, 1e3, "K"}};
     for (const Scale& s : kScales) {
-        if (a >= s.div) {
+        if (a >= s.from) {
             const double scaled = v / s.div;
             const int d = std::abs(scaled) >= 100 ? 0 : (std::abs(scaled) >= 10 ? 1 : 2);
             return loc.toString(scaled, 'f', qMin(d, qMax(decimals, 0))) + QLatin1String(s.suffix);

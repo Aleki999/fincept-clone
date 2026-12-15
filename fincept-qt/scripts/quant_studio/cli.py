@@ -154,7 +154,10 @@ def cmd_indicator(req: dict) -> dict:
     if req.get("code"):
         before = {k: id(v.func) for k, v in indicators.REGISTRY.items()}
         ns: Dict[str, Any] = {"__name__": "qs_preview"}
-        exec(compile(req["code"], req.get("filename", "<indicator>"), "exec"), ns)  # noqa: S102
+        fname = req.get("filename", "<indicator>")
+        import linecache
+        linecache.cache[fname] = (len(req["code"]), None, req["code"].splitlines(True), fname)
+        exec(compile(req["code"], fname, "exec"), ns)  # noqa: S102 - the user's own indicator code
         names += [k for k, v in indicators.REGISTRY.items() if before.get(k) != id(v.func)]
     if not names:
         raise ValueError("no indicator to compute (pass names, or code that uses @indicator)")
@@ -189,6 +192,14 @@ def cmd_import(req: dict) -> dict:
     return {"file": str(path), "bars": len(df), "first": str(df.index[0]), "last": str(df.index[-1])}
 
 
+def cmd_inspect(req: dict) -> dict:
+    """Class name, declared params and docstring of the strategy in ``code``."""
+    cls = _strategy(req)
+    import inspect as _inspect
+    return {"strategy": cls.__name__, "params": dict(cls.params),
+            "doc": (_inspect.getdoc(cls) or "").split("\n")[0]}
+
+
 def cmd_live(req: dict) -> dict:
     from quant_studio.live import LiveSession
 
@@ -208,7 +219,7 @@ def cmd_live(req: dict) -> dict:
 COMMANDS = {
     "workspace": cmd_workspace, "backtest": cmd_backtest, "optimize": cmd_optimize,
     "walkforward": cmd_walkforward, "montecarlo": cmd_montecarlo, "indicator": cmd_indicator,
-    "import": cmd_import, "live": cmd_live,
+    "import": cmd_import, "live": cmd_live, "inspect": cmd_inspect,
 }
 
 

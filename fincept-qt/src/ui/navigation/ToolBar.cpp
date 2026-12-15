@@ -793,6 +793,7 @@ QMenu* ToolBar::build_navigate_menu() {
     nav(mkt, tr("Relationship Map"), "relationship_map");
 
     auto* trd = add_sub(tr("Trading & Portfolio"));
+    nav(trd, tr("Quant Studio"), "quant_studio");
     nav(trd, tr("Equity Trading"), "equity_trading");
     nav(trd, tr("Alpha Arena"), "alpha_arena");
     nav(trd, tr("Prediction Markets"), "polymarket");

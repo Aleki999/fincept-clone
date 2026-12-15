@@ -104,7 +104,7 @@ class LiveSession:
         s = self.engine.strategy
         inds = {name: _num(arr[i]) for name, arr, _ in s._declared}
         self.emit({"type": "bar", "bar": {"ts": str(bar.name), **{k: _num(bar[k]) for k in qdata.COLUMNS}},
-                   "indicators": inds})
+                   "indicators": inds, "overlays": [name for name, _, ov in s._declared if ov]})
         for f in b.fills[n_fills:]:
             self.emit({"type": "fill", **f})
         for t in b.trades[n_trades:]:

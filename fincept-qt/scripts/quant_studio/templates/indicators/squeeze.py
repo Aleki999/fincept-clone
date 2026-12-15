@@ -1,7 +1,8 @@
 """Volatility squeeze: Bollinger Bands inside the Keltner channel.
 
 Every file in the workspace indicators/ folder is loaded at start-up; each
-@indicator function becomes available as ta.<name> and in the chart picker.
+@indicator function becomes available to strategies as ta.<name>. Open
+the file and press Run (Ctrl+Enter) to preview it on the chart.
 """
 import pandas as pd
 
