@@ -5,6 +5,7 @@
 
 #include "screens/quant_studio/QsChart.h"
 #include "screens/quant_studio/QsCodeEditor.h"
+#include "services/quant_studio/QsBrokerExecutor.h"
 #include "services/quant_studio/QuantStudioClient.h"
 #include "ui/theme/Theme.h"
 
@@ -120,7 +121,12 @@ QLabel* small_label(const QString& text, QWidget* parent) {
 QuantStudioScreen::QuantStudioScreen(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("QuantStudioScreen"));
     client_ = new services::QuantStudioClient(this);
+    exec_ = new services::QsBrokerExecutor(this);
     build_ui();
+    connect(exec_, &services::QsBrokerExecutor::log, this, [this](const QString& m, bool err) { log(m, err); });
+    connect(exec_, &services::QsBrokerExecutor::order_event, this, &QuantStudioScreen::on_exec_order);
+    connect(exec_, &services::QsBrokerExecutor::position_changed, this, [this](double, double) { update_exec_status(); });
+    connect(exec_, &services::QsBrokerExecutor::halted_changed, this, [this](bool, const QString&) { update_exec_status(); });
     apply_styles();
     connect(&ui::ThemeManager::instance(), &ui::ThemeManager::theme_changed, this, [this] { apply_styles(); });
 }
@@ -130,6 +136,8 @@ QuantStudioScreen::~QuantStudioScreen() {
         job_token_->store(true);
     if (client_)
         client_->stop_live();
+    if (exec_)
+        exec_->stop(); // rejects an order still waiting for approval
 }
 
 // ── layout ───────────────────────────────────────────────────────────────────
@@ -162,7 +170,7 @@ void QuantStudioScreen::build_ui() {
     main_split_->setStretchFactor(0, 0);
     main_split_->setStretchFactor(1, 1);
     main_split_->setStretchFactor(2, 0);
-    main_split_->setSizes({240, 900, 280});
+    main_split_->setSizes({240, 900, 310});
     root->addWidget(main_split_, 1);
 
     auto* save = new QShortcut(QKeySequence::Save, this);
@@ -260,7 +268,7 @@ QWidget* QuantStudioScreen::build_toolbar() {
     opt_btn_ = make_button(tr("Optimize"), tr("Sweep the parameter ranges in the Parameters panel"), bar);
     wf_btn_ = make_button(tr("Walk-forward"), tr("Optimise in-sample, test out-of-sample, fold by fold"), bar);
     mc_btn_ = make_button(tr("Monte Carlo"), tr("Resample the backtest's trades to see the spread of outcomes"), bar);
-    live_btn_ = make_button(tr("● Go live (paper)"), tr("Run the strategy on the live feed against a paper account"), bar);
+    live_btn_ = make_button(tr("● Go live"), tr("Run the strategy on the live feed; orders go where LIVE EXECUTION says"), bar);
     cancel_btn_ = make_button(tr("Cancel"), tr("Stop the running job"), bar);
     cancel_btn_->setEnabled(false);
     auto* import_btn = make_button(tr("Import data"), tr("Download the source/symbol/timeframe/range above into the local data library"), bar);
@@ -412,7 +420,53 @@ QWidget* QuantStudioScreen::build_params_panel() {
     mc_method_->addItem(tr("Shuffle order"), QStringLiteral("shuffle"));
     form->addRow(small_label(tr("MC method"), w), mc_method_);
     v->addLayout(form);
-    w->setMinimumWidth(220);
+
+    auto* exec = new QLabel(tr("LIVE EXECUTION"), w);
+    exec->setObjectName(QStringLiteral("qsSection"));
+    v->addWidget(exec);
+    auto* ef = new QFormLayout;
+    ef->setContentsMargins(0, 0, 0, 0);
+    ef->setLabelAlignment(Qt::AlignLeft);
+    exec_account_ = new QComboBox(w);
+    exec_account_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    exec_account_->setMinimumContentsLength(12);
+    exec_account_->setToolTip(tr("Where Go live sends orders. Local simulation never leaves this process; a broker "
+                                 "account (PAPER or LIVE, as set in Accounts) gets real orders through the terminal's "
+                                 "order path, approvals and risk checks."));
+    ef->addRow(small_label(tr("Account"), w), exec_account_);
+    exec_symbol_ = new QLineEdit(w);
+    exec_symbol_->setPlaceholderText(tr("same as data symbol"));
+    exec_symbol_->setToolTip(tr("The broker's symbol for the instrument, when it differs from the data feed's."));
+    ef->addRow(small_label(tr("Broker sym"), w), exec_symbol_);
+    exec_exchange_ = new QComboBox(w);
+    exec_exchange_->setEditable(true);
+    ef->addRow(small_label(tr("Exchange"), w), exec_exchange_);
+    exec_product_ = new QComboBox(w);
+    exec_product_->addItem(tr("Intraday"), int(trading::ProductType::Intraday));
+    exec_product_->addItem(tr("Delivery"), int(trading::ProductType::Delivery));
+    exec_product_->addItem(tr("Margin"), int(trading::ProductType::Margin));
+    exec_product_->addItem(tr("MTF"), int(trading::ProductType::MTF));
+    ef->addRow(small_label(tr("Product"), w), exec_product_);
+    exec_max_pos_ = new QDoubleSpinBox(w);
+    exec_max_pos_->setRange(0, 1e9);
+    exec_max_pos_->setDecimals(4);
+    exec_max_pos_->setValue(0);
+    exec_max_pos_->setSpecialValueText(tr("required"));
+    exec_max_pos_->setToolTip(tr("The most units this run may hold at the broker, long or short. The strategy's own "
+                                 "sizing (from Capital) is capped to it."));
+    ef->addRow(small_label(tr("Max pos"), w), exec_max_pos_);
+    exec_max_orders_ = new QSpinBox(w);
+    exec_max_orders_->setRange(1, 10000);
+    exec_max_orders_->setValue(50);
+    exec_max_orders_->setToolTip(tr("Execution halts after this many orders in one run."));
+    ef->addRow(small_label(tr("Max orders"), w), exec_max_orders_);
+    exec_fractional_ = new QCheckBox(tr("Fractional qty"), w);
+    exec_fractional_->setToolTip(tr("Only if the broker accepts fractional orders for this instrument."));
+    ef->addRow(QString(), exec_fractional_);
+    v->addLayout(ef);
+    connect(exec_account_, &QComboBox::currentIndexChanged, this, [this](int) { on_exec_account_changed(); });
+    reload_exec_accounts();
+    w->setMinimumWidth(250);
     return w;
 }
 
@@ -534,17 +588,39 @@ QWidget* QuantStudioScreen::build_results() {
     auto* livel = new QVBoxLayout(live);
     livel->setContentsMargins(6, 6, 6, 6);
     auto* lhead = new QHBoxLayout;
-    live_quote_ = new QLabel(tr("Not running. Paper account only: no order reaches a broker."), live);
+    live_quote_ = new QLabel(tr("Not running. Pick where orders go under LIVE EXECUTION, then Go live."), live);
     live_quote_->setObjectName(QStringLiteral("qsHeadline"));
     live_account_ = new QLabel(live);
     lhead->addWidget(live_quote_, 1);
     lhead->addWidget(live_account_);
     livel->addLayout(lhead);
+    auto* ehead = new QHBoxLayout;
+    exec_status_ = new QLabel(live);
+    exec_status_->setObjectName(QStringLiteral("qsExecStatus"));
+    flatten_btn_ = new QPushButton(tr("Flatten"), live);
+    flatten_btn_->setObjectName(QStringLiteral("qsFlatten"));
+    flatten_btn_->setToolTip(tr("Stop the strategy's orders and close the position this run opened at the broker "
+                                "(not any position the account held before)."));
+    flatten_btn_->setEnabled(false);
+    connect(flatten_btn_, &QPushButton::clicked, this, [this] {
+        exec_->flatten();
+        update_exec_status();
+    });
+    ehead->addWidget(exec_status_, 1);
+    ehead->addWidget(flatten_btn_);
+    livel->addLayout(ehead);
     auto* lsplit = new QSplitter(Qt::Vertical, live);
     live_chart_ = new QsChart(lsplit);
-    live_fills_ = make_table(lsplit, {tr("Time"), tr("Side"), tr("Qty"), tr("Price"), tr("Commission"), tr("Reason")});
+    auto* tables = new QSplitter(Qt::Horizontal, lsplit);
+    live_fills_ = make_table(tables, {tr("Time"), tr("Side"), tr("Qty"), tr("Price"), tr("Commission"), tr("Reason")});
+    live_fills_->setToolTip(tr("The strategy's own fills (paper account, or the shadow account in broker mode)."));
+    live_orders_ = make_table(tables, {tr("Time"), tr("Side"), tr("Qty"), tr("Status"), tr("Avg price"),
+                                       tr("Order id"), tr("Note")});
+    live_orders_->setToolTip(tr("Orders sent to the broker account, with the fills read back from it."));
+    tables->addWidget(live_fills_);
+    tables->addWidget(live_orders_);
     lsplit->addWidget(live_chart_);
-    lsplit->addWidget(live_fills_);
+    lsplit->addWidget(tables);
     lsplit->setSizes({400, 160});
     livel->addWidget(lsplit, 1);
     results_->addTab(live, tr("Live"));
@@ -589,11 +665,15 @@ void QuantStudioScreen::apply_styles() {
                             "QTabWidget::pane{border:none;}"
                             "QTabBar::tab{background:%2;color:%5;padding:5px 12px;border:none;}"
                             "QTabBar::tab:selected{color:%6;border-bottom:2px solid %4;}"
-                            "QSplitter::handle{background:%3;}")
+                            "QSplitter::handle{background:%3;}"
+                            "#qsExecStatus{color:%5;}"
+                            "#qsExecStatus[state=\"paper\"]{color:%4;font-weight:600;}"
+                            "#qsExecStatus[state=\"live\"],#qsExecStatus[state=\"halted\"]{color:%11;font-weight:700;}"
+                            "#qsFlatten:enabled{background:%11;color:%10;border:1px solid %11;font-weight:700;}")
                             .arg(c::BG_BASE(), c::BG_SURFACE(), c::BORDER_DIM(), c::AMBER(), c::TEXT_SECONDARY(),
                                  c::TEXT_PRIMARY(), c::BG_RAISED(), c::BG_HOVER())
                             .arg(ui::fonts::font_px(-3))
-                            .arg(c::TEXT_ON_ACCENT());
+                            .arg(c::TEXT_ON_ACCENT(), c::NEGATIVE());
     setStyleSheet(css);
     for (int i = 0; i < editors_->count(); ++i)
         if (auto* ed = qobject_cast<QsCodeEditor*>(editors_->widget(i)))
@@ -613,6 +693,8 @@ void QuantStudioScreen::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     if (!workspace_loaded_)
         load_workspace();
+    if (!client_->live_running())
+        reload_exec_accounts(); // accounts may have been added or switched to LIVE meanwhile
 }
 
 // ── workspace ────────────────────────────────────────────────────────────────
@@ -884,7 +966,8 @@ void QuantStudioScreen::inspect_current() {
                 log(err, true);
                 return;
             }
-            params_title_->setText(tr("PARAMETERS — %1").arg(res.value("strategy").toString()));
+            strategy_name_ = res.value("strategy").toString();
+            params_title_->setText(tr("PARAMETERS — %1").arg(strategy_name_));
             params_file_ = path;
             fill_params(res.value("params").toObject());
         },
@@ -994,6 +1077,13 @@ QVariantMap QuantStudioScreen::save_state() const {
         {"commission_bps", commission_bps_->value()},
         {"slippage_bps", slippage_bps_->value()},
         {"allow_short", allow_short_->isChecked()},
+        {"exec_account", exec_account_->currentData().toString()},
+        {"exec_symbol", exec_symbol_->text()},
+        {"exec_exchange", exec_exchange_->currentText()},
+        {"exec_product", exec_product_->currentData().toInt()},
+        {"exec_max_pos", exec_max_pos_->value()},
+        {"exec_max_orders", exec_max_orders_->value()},
+        {"exec_fractional", exec_fractional_->isChecked()},
         {"current", current_path()},
         {"open", open},
     };
@@ -1019,6 +1109,20 @@ void QuantStudioScreen::restore_state(const QVariantMap& s) {
         slippage_bps_->setValue(s.value("slippage_bps").toDouble());
     if (s.contains("allow_short"))
         allow_short_->setChecked(s.value("allow_short").toBool());
+    // the account choice is restored, never a run: Go live is always a fresh decision
+    reload_exec_accounts();
+    if (const int a = exec_account_->findData(s.value("exec_account").toString()); a >= 0)
+        exec_account_->setCurrentIndex(a);
+    exec_symbol_->setText(s.value("exec_symbol").toString());
+    if (s.contains("exec_exchange"))
+        exec_exchange_->setCurrentText(s.value("exec_exchange").toString());
+    if (const int pr = exec_product_->findData(s.value("exec_product", 0).toInt()); pr >= 0)
+        exec_product_->setCurrentIndex(pr);
+    if (s.contains("exec_max_pos"))
+        exec_max_pos_->setValue(s.value("exec_max_pos").toDouble());
+    if (s.contains("exec_max_orders"))
+        exec_max_orders_->setValue(s.value("exec_max_orders").toInt());
+    exec_fractional_->setChecked(s.value("exec_fractional").toBool());
     for (const QString& p : s.value("open").toStringList())
         if (QFileInfo::exists(p))
             open_file(p);

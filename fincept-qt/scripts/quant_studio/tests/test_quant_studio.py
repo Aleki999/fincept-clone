@@ -344,3 +344,68 @@ def test_traceback_quotes_the_code_that_ran(tmp_path):
               "data": {"source": "synthetic", "symbol": "TB"}}, tmp_path)
     out = json.loads(p.stdout)
     assert not out["ok"] and "undefined_name" in out["traceback"]
+
+
+# ── live: broker execution mode ─────────────────────────────────────────────
+
+def _ticks(prices, tf_seconds=60, per_bar=1):
+    """One tick per bar by default; each bar closes when the next bar's first tick arrives."""
+    t0 = pd.Timestamp("2026-01-05 14:30", tz="UTC")
+    for k, p in enumerate(prices):
+        yield {"ts": t0 + pd.Timedelta(seconds=tf_seconds * k // per_bar), "price": float(p)}
+
+
+def _run_live(cls, prices, execution, per_bar=1, **kw):
+    from quant_studio.live import LiveSession
+    events = []
+    sess = LiveSession(cls, "synthetic", "T", "1m", config=Config(capital=10_000, commission_pct=0,
+                                                                  slippage_bps=0, fractional=False),
+                       emit=events.append, feed=_ticks(prices, per_bar=per_bar), execution=execution, **kw)
+    sess._history = lambda: pd.DataFrame(columns=qdata.COLUMNS, index=pd.DatetimeIndex([], name="ts"))
+    sess.run()
+    return events
+
+
+class BuyThirdBar(Strategy):
+    def next(self):
+        if self.i == 2 and not self.position:
+            self.buy(size=7)
+        if self.i == 5 and self.position:
+            self.exit()
+
+
+def test_live_broker_mode_emits_targets_at_bar_close():
+    ev = _run_live(BuyThirdBar, [100, 101, 102, 103, 104, 105, 106, 107], "broker")
+    targets = [e for e in ev if e["type"] == "target"]
+    assert [t["qty"] for t in targets] == [7, 0]
+    # acted on at the close of the signal bar (bar 2 closes at 102), not the next open
+    assert targets[0]["price"] == 102
+
+
+def test_live_paper_mode_emits_no_targets():
+    ev = _run_live(BuyThirdBar, [100, 101, 102, 103, 104, 105, 106, 107], "paper")
+    assert not [e for e in ev if e["type"] == "target"]
+    assert [e for e in ev if e["type"] == "fill"]
+
+
+class StopOnTick(Strategy):
+    def next(self):
+        if self.i == 1 and not self.position:
+            self.buy(size=3, sl=95)
+
+
+def test_live_broker_mode_checks_stops_on_ticks():
+    # 4 ticks per bar: the drop to 94 inside bar 3 stops out before that bar closes
+    prices = [100] * 8 + [99, 98, 94, 99] + [99] * 8
+    ev = _run_live(StopOnTick, prices, "broker", per_bar=4)
+    targets = [e for e in ev if e["type"] == "target"]
+    assert [t["qty"] for t in targets] == [3, 0]
+    assert targets[1]["reason"] == "stop_loss" and targets[1]["price"] == 94
+    bars_before_stop = [e for e in ev[: ev.index(targets[1])] if e["type"] == "bar"]
+    assert len(bars_before_stop) == 2
+
+
+def test_live_rejects_unknown_execution():
+    from quant_studio.live import LiveSession
+    with pytest.raises(ValueError):
+        LiveSession(BuyThirdBar, "synthetic", "T", "1m", execution="real")

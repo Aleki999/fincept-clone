@@ -211,7 +211,8 @@ def cmd_live(req: dict) -> dict:
     tf = d.get("timeframe", "1m")
     sess = LiveSession(cls, d.get("source", "synthetic"), d.get("symbol", "DEMO"), tf,
                        req.get("params"), _config(req, tf), int(req.get("warmup_bars", 300)),
-                       emit=emit, tick_speed=float(req.get("tick_speed", 0.25)))
+                       emit=emit, tick_speed=float(req.get("tick_speed", 0.25)),
+                       execution=str(req.get("execution", "paper")))
     sess.run(req.get("max_bars"), req.get("max_seconds"))
     return {}
 

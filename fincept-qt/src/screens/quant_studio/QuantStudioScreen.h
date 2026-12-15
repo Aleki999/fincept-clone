@@ -1,7 +1,7 @@
 #pragma once
 // QUANT STUDIO — write strategies and indicators in Python, backtest them,
 // stress-test them (parameter sweep, walk-forward, Monte Carlo) and run them
-// live on a paper account, in one screen.
+// live (local simulation, or orders to a connected broker account), in one screen.
 //
 //   left    workspace: strategies/, indicators/, the local data library
 //   centre  editor tabs (Ctrl+Enter runs, Ctrl+S saves) over the result tabs
@@ -38,6 +38,8 @@ class QTreeWidgetItem;
 
 namespace fincept::services {
 class QuantStudioClient;
+class QsBrokerExecutor;
+struct QsExecConfig;
 }
 
 namespace fincept::screens {
@@ -110,6 +112,13 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     void on_reply(Job job, bool ok, const QJsonObject& res, const QString& error);
     void on_live_event(const QJsonObject& ev);
     void on_live_finished(const QString& reason);
+    // broker execution (QuantStudioScreen_Run.cpp)
+    void reload_exec_accounts();
+    void on_exec_account_changed();
+    bool confirm_broker_run(const services::QsExecConfig& cfg, const QString& account_label, bool live);
+    void stop_live_with_prompt();
+    void on_exec_order(const QJsonObject& ev);
+    void update_exec_status();
     void set_busy(bool busy, const QString& label = {});
     void log(const QString& line, bool error = false);
     void show_error(const QString& error);
@@ -126,6 +135,10 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     void refresh_live_chart();
 
     services::QuantStudioClient* client_ = nullptr;
+    services::QsBrokerExecutor* exec_ = nullptr;
+    QString strategy_name_; // class name the last inspect reported
+    bool broker_run_ = false; // the live run (current or last) sent orders through exec_
+    bool stopping_ = false;   // Stop pressed: late strategy events trade nothing
     std::shared_ptr<std::atomic<bool>> job_token_;
     Job job_ = Job::None;
     bool workspace_loaded_ = false;
@@ -166,6 +179,14 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     QCheckBox* anchored_ = nullptr;
     QSpinBox* mc_runs_ = nullptr;
     QComboBox* mc_method_ = nullptr;
+    // execution (right panel)
+    QComboBox* exec_account_ = nullptr; // data "" = local simulation
+    QLineEdit* exec_symbol_ = nullptr;  // empty = the data symbol
+    QComboBox* exec_exchange_ = nullptr;
+    QComboBox* exec_product_ = nullptr;
+    QDoubleSpinBox* exec_max_pos_ = nullptr;
+    QSpinBox* exec_max_orders_ = nullptr;
+    QCheckBox* exec_fractional_ = nullptr;
     QHash<QString, QJsonObject> param_values_by_file_; // path -> {name: value}
     QHash<QString, QJsonObject> param_ranges_by_file_; // path -> {name: "range text"}
     QString params_file_;                               // file the table shows
@@ -192,6 +213,9 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     QLabel* live_account_ = nullptr;
     quant_studio::QsChart* live_chart_ = nullptr;
     QTableWidget* live_fills_ = nullptr;
+    QTableWidget* live_orders_ = nullptr;
+    QLabel* exec_status_ = nullptr;
+    QPushButton* flatten_btn_ = nullptr;
     QVector<qint64> live_t_;
     QVector<double> live_o_, live_h_, live_l_, live_c_;
     QHash<QString, QVector<double>> live_ind_;

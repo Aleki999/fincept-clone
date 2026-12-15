@@ -5,18 +5,19 @@ Quant Studio is the terminal's strategy workbench. In one screen you can:
 - write strategies and custom indicators in Python
 - backtest them against several data sources
 - stress-test them with a parameter sweep, walk-forward analysis and Monte Carlo
-- run the same strategy file live against a paper account
+- run the same strategy file live: on a local simulation, or sending orders to any broker account connected in the terminal (paper or live)
 
 Open it from **Navigate › Trading & Portfolio › Quant Studio**, the command bar (`qs`, `quant`, `studio`), or the **Quant Lab** perspective.
 
 ```
 ┌ toolbar: source · symbol · timeframe · range · capital · commission · slippage ─────────────┐
-│ ▶ Run   Optimize   Walk-forward   Monte Carlo   ● Go live (paper)   Cancel   Import data    │
+│ ▶ Run   Optimize   Walk-forward   Monte Carlo   ● Go live   Cancel   Import data            │
 ├──────────────┬──────────────────────────────────────────────────────────┬──────────────────┤
 │ WORKSPACE    │ editor tabs (Ctrl+Enter / F5 runs, Ctrl+S saves)         │ PARAMETERS       │
 │  Strategies  ├──────────────────────────────────────────────────────────┤  value · sweep   │
 │  Indicators  │ Overview · Chart · Trades · Optimize · Walk-forward ·    │ ROBUSTNESS       │
 │  Data library│ Monte Carlo · Live · Indicators · Console                │  objective, folds│
+│              │                                                          │ LIVE EXECUTION   │
 └──────────────┴──────────────────────────────────────────────────────────┴──────────────────┘
 ```
 
@@ -194,15 +195,63 @@ For LSE Data, add your key in **Settings › Credentials** as *LSE Data (London 
 
 Quant Studio runs your code in a Python process that receives only `LSE_API_KEY`. No other stored credential reaches strategy code.
 
-## Live (paper)
+## Live
 
 **Go live** does the following:
 
 1. Loads recent history for the source, symbol and timeframe, and replays it through the strategy without trading, so the indicators are warm.
 2. Streams ticks and builds bars from them.
-3. Runs `next()` on every closed bar against a local paper account, with the same fill rules as a backtest.
+3. Runs `next()` on every closed bar.
 
-The Live tab shows the quote, the candles with your indicators, paper equity, and every fill. **No order reaches a broker.** Routing to a real account goes through the terminal's existing broker integrations.
+Where the orders go is set under **LIVE EXECUTION** in the right panel.
+
+### Local simulation (default)
+
+The strategy trades a local paper account with the same fill rules as a backtest: an order placed after a bar closes fills at the next bar's open. Nothing leaves the process.
+
+### A broker account
+
+Pick any account connected in **Accounts**: the built-in paper account, a broker's paper venue, or a live account. Accounts marked **LIVE** trade real money.
+
+| Field | Meaning |
+|---|---|
+| Broker sym | The broker's symbol, when it differs from the data feed's (e.g. data `AAPL` from Yahoo, broker `AAPL`; data `RELIANCE.NS`, broker `RELIANCE`). Empty uses the data symbol. |
+| Exchange | The broker exchange for the order (the broker's own list, or type one). |
+| Product | Intraday, Delivery, Margin or MTF. |
+| Max pos | **Required.** The most units this run may hold, long or short. The strategy sizes from **Capital** as usual and is capped to this. |
+| Max orders | Execution halts after this many orders in one run. |
+| Fractional qty | Send fractional quantities (only for brokers and instruments that take them). Otherwise quantities are whole units. |
+
+How it works:
+
+- The strategy keeps a **shadow account**. A decision made at a bar's close is acted on at that close (not at the next open), and stop-loss / take-profit levels are checked on **every tick**.
+- Each time the shadow position changes, the terminal sends the market orders that take *this run's* position at the broker to the same target. A reversal is sent as a close, then an open.
+- Every order goes through the terminal's normal order path: validation, risk gate, rate limits, idempotency and the audit log. Orders carry the source `script:quant_studio/<Strategy>`.
+- If the account is in **Semi-Auto**, every order waits for approval in the **Action Center**. If you reject one, the run accepts the difference and does not ask again for the same order.
+- The run's position moves only by fills read back from the broker's order book.
+- A position the account already held in the symbol is reported when the run starts and is never traded or flattened.
+
+The run **halts**, and sends no more strategy orders, when:
+
+- an order is rejected
+- a fill cannot be confirmed within about 30 seconds
+- the order limit is reached
+- you press Stop
+
+**Flatten** closes exactly the quantity this run opened. It is sent as a kill-switch order, so it is never held for approval, and it works while halted or after the run has stopped. When you press **Stop** while the run holds a position, you are asked whether to flatten it or keep it.
+
+Before starting, a confirmation lists the account, instrument, limits and signal source. For a LIVE account the button reads **Send real orders**, and Enter defaults to Cancel. Synthetic data cannot drive a LIVE account.
+
+The Live tab shows two tables:
+
+- the strategy's own (shadow) fills
+- the broker orders with their status: sending, awaiting approval, accepted, filled, rejected or unconfirmed
+
+**Limits to know before trading real money:**
+
+- Stops and targets are market orders sent by the terminal. Nothing rests at the broker. If the terminal, the data feed or the network stops, so does protection, and the position stays open until you close it (here, in the broker's own app, or with the terminal's kill switch).
+- Signals come from the data feed you picked (LSE Data or Yahoo), not from the broker's own quotes. Fills can differ from the prices the strategy saw, so watch the gap between the two tables.
+- Yahoo prices are delayed. For real money, use a real-time feed.
 
 ## Running the engine without the terminal
 

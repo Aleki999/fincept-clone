@@ -1484,6 +1484,7 @@ set(SERVICE_SOURCES
     src/services/ai_quant_lab/AIQuantLabService.cpp
     src/services/backtesting/BacktestingService.cpp
     src/services/quant_studio/QuantStudioClient.cpp
+    src/services/quant_studio/QsBrokerExecutor.cpp
     src/services/backtesting/BacktestBrokerData.cpp
     src/services/backtesting/BacktestRunStore.cpp
     src/services/backtesting/BacktestRunProtocol.cpp

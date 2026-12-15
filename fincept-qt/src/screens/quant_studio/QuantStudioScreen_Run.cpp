@@ -5,6 +5,7 @@
 
 #include "screens/quant_studio/QsChart.h"
 #include "screens/quant_studio/QsCodeEditor.h"
+#include "services/quant_studio/QsBrokerExecutor.h"
 #include "services/quant_studio/QuantStudioClient.h"
 #include "ui/theme/Theme.h"
 
@@ -16,12 +17,15 @@
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QGridLayout>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QStyle>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -721,9 +725,7 @@ void QuantStudioScreen::reset_live_view() {
 
 void QuantStudioScreen::toggle_live() {
     if (client_->live_running()) {
-        client_->stop_live();
-        live_btn_->setText(tr("● Go live (paper)"));
-        log(tr("Stopping live session…"));
+        stop_live_with_prompt();
         return;
     }
     if (!current_editor() || current_is_indicator()) {
@@ -737,15 +739,240 @@ void QuantStudioScreen::toggle_live() {
     }
     stash_params();
     QJsonObject req = base_request(QStringLiteral("live"));
+
+    // Where the orders go: the local simulation, or a broker account via the terminal.
+    const QString account_id = exec_account_->currentData().toString();
+    const bool to_broker = !account_id.isEmpty();
+    if (exec_->armed() && std::abs(exec_->executed()) > 0) {
+        // the previous broker run still holds a position this executor is tracking
+        QMessageBox box(QMessageBox::Question, tr("Previous run still open"),
+                        tr("The previous run still holds %1 %2 at the broker. A new run starts its own count from "
+                           "zero, so Flatten would no longer cover it.")
+                            .arg(QString::number(exec_->executed(), 'g', 10), exec_->config().symbol),
+                        QMessageBox::NoButton, this);
+        auto* leave = box.addButton(tr("Leave it in the account"), QMessageBox::DestructiveRole);
+        box.addButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() != leave)
+            return;
+        exec_->forget();
+    }
+    if (exec_->busy()) {
+        show_error(tr("The previous run's last order is still being confirmed. Try again in a moment."));
+        return;
+    }
+    if (to_broker) {
+        const bool live = exec_account_->currentData(Qt::UserRole + 1).toBool();
+        if (src == QLatin1String("synthetic") && live) {
+            show_error(tr("Synthetic prices are made up: they cannot drive a LIVE account. Pick LSE Data or Yahoo, or "
+                          "use a PAPER account."));
+            return;
+        }
+        services::QsExecConfig cfg;
+        cfg.account_id = account_id;
+        cfg.symbol = exec_symbol_->text().trimmed().isEmpty() ? symbol_->text().trimmed() : exec_symbol_->text().trimmed();
+        cfg.exchange = exec_exchange_->currentText().trimmed();
+        cfg.product = trading::ProductType(exec_product_->currentData().toInt());
+        cfg.max_position = exec_max_pos_->value();
+        cfg.max_orders = exec_max_orders_->value();
+        cfg.fractional = exec_fractional_->isChecked();
+        cfg.strategy = strategy_name_.isEmpty() ? QFileInfo(current_path()).completeBaseName() : strategy_name_;
+        if (!(cfg.max_position > 0)) {
+            show_error(tr("Set Max pos under LIVE EXECUTION: it caps what this run can hold at the broker."));
+            return;
+        }
+        if (!confirm_broker_run(cfg, exec_account_->currentText(), live))
+            return;
+        QString err;
+        if (!exec_->start(cfg, &err)) {
+            show_error(err);
+            return;
+        }
+        req.insert("execution", QStringLiteral("broker"));
+        QJsonObject c = req.value("config").toObject();
+        c.insert("fractional", cfg.fractional); // the shadow account sizes in units the broker takes
+        req.insert("config", c);
+        live_orders_->setRowCount(0);
+    } else {
+        exec_->forget();
+    }
+    broker_run_ = to_broker;
+    stopping_ = false;
     reset_live_view();
+    status_->clear(); // drop an earlier refusal's message
     live_btn_->setText(tr("■ Stop live"));
+    exec_account_->setEnabled(false);
     live_quote_->setText(tr("Connecting to %1 for %2…").arg(source_->currentText(), symbol_->text()));
     results_->setCurrentIndex(results_->indexOf(live_chart_->parentWidget()->parentWidget()));
-    log(tr("Live paper session started: %1 %2 %3").arg(QFileInfo(current_path()).fileName(), symbol_->text(),
-                                                       timeframe_->currentText()));
+    log(tr("Live session started: %1 %2 %3 → %4")
+            .arg(QFileInfo(current_path()).fileName(), symbol_->text(), timeframe_->currentText(),
+                 to_broker ? exec_account_->currentText() : tr("local simulation")));
+    update_exec_status();
     client_->start_live(
         req, [this](const QJsonObject& ev) { on_live_event(ev); },
         [this](const QString& reason) { on_live_finished(reason); });
+}
+
+bool QuantStudioScreen::confirm_broker_run(const services::QsExecConfig& cfg, const QString& account_label,
+                                           bool live) {
+    const QString what =
+        tr("<p>Strategy <b>%1</b> will send <b>%2</b> market orders to <b>%3</b>.</p>"
+           "<table>"
+           "<tr><td>Instrument</td><td><b>%4</b> %5 · %6</td></tr>"
+           "<tr><td>Signals from</td><td>%7 %8 %9</td></tr>"
+           "<tr><td>Max position</td><td><b>%10</b> units, long or short%11</td></tr>"
+           "<tr><td>Max orders</td><td>%12 for this run</td></tr>"
+           "</table>"
+           "<p>Stops and targets in the code are checked here on every tick and sent as market orders: nothing rests "
+           "at the broker. If the terminal, the data feed or the connection stops, the position stays open until you "
+           "close it. Execution halts on any rejected or unconfirmed order.</p>")
+            .arg(cfg.strategy.toHtmlEscaped(), live ? tr("REAL") : tr("paper"), account_label.toHtmlEscaped(),
+                 cfg.symbol.toHtmlEscaped(), cfg.exchange.toHtmlEscaped(), exec_product_->currentText(),
+                 source_->currentText(), symbol_->text().toHtmlEscaped(), timeframe_->currentText(),
+                 QString::number(cfg.max_position, 'g', 10),
+                 allow_short_->isChecked() ? QString() : tr(" (shorts off: long only)"))
+            .arg(cfg.max_orders);
+    QMessageBox box(live ? QMessageBox::Warning : QMessageBox::Question,
+                    live ? tr("Trade with real money?") : tr("Start broker paper run?"), what, QMessageBox::NoButton,
+                    this);
+    box.setTextFormat(Qt::RichText);
+    // QMessageBox sizes itself to its text's shortest wrap; give the table room
+    if (auto* grid = qobject_cast<QGridLayout*>(box.layout()))
+        grid->addItem(new QSpacerItem(fontMetrics().averageCharWidth() * 70, 0, QSizePolicy::Minimum,
+                                      QSizePolicy::Expanding),
+                      grid->rowCount(), 0, 1, grid->columnCount());
+    auto* go = box.addButton(live ? tr("Send real orders") : tr("Start"), QMessageBox::AcceptRole);
+    auto* no = box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(no); // Enter never starts a real-money run
+    box.exec();
+    return box.clickedButton() == go;
+}
+
+void QuantStudioScreen::stop_live_with_prompt() {
+    if (broker_run_ && exec_->armed() && (std::abs(exec_->executed()) > 0 || exec_->busy())) {
+        const QString held = tr("This run holds %1 %2 at the broker")
+                                 .arg(QString::number(exec_->executed(), 'g', 10), exec_->config().symbol);
+        QMessageBox box(QMessageBox::Question, tr("Stop live"),
+                        exec_->busy() ? held + tr(", and an order is still in flight. Close the run's position once "
+                                                  "it settles?")
+                                      : held + tr(". Close it before stopping?"),
+                        QMessageBox::NoButton, this);
+        auto* flat = box.addButton(tr("Flatten and stop"), QMessageBox::AcceptRole);
+        auto* keep = box.addButton(tr("Stop, keep position"), QMessageBox::DestructiveRole);
+        box.addButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() == flat)
+            exec_->flatten();
+        else if (box.clickedButton() != keep)
+            return;
+    }
+    // From here on the strategy's events (still arriving until its process exits) send nothing.
+    stopping_ = true;
+    if (broker_run_)
+        exec_->halt(tr("run stopped"));
+    client_->stop_live();
+    live_btn_->setText(tr("Stopping…"));
+    live_btn_->setEnabled(false); // until the strategy process has exited (on_live_finished)
+    log(tr("Stopping live session…"));
+}
+
+void QuantStudioScreen::reload_exec_accounts() {
+    if (!exec_account_)
+        return;
+    const QString keep = exec_account_->currentData().toString();
+    QSignalBlocker block(exec_account_);
+    exec_account_->clear();
+    exec_account_->addItem(tr("Local simulation (no broker)"), QString());
+    for (const auto& a : services::QsBrokerExecutor::accounts()) {
+        exec_account_->addItem(a.label, a.id);
+        const int i = exec_account_->count() - 1;
+        exec_account_->setItemData(i, a.live, Qt::UserRole + 1);
+        exec_account_->setItemData(i, a.exchanges, Qt::UserRole + 2);
+        exec_account_->setItemData(i, a.default_exchange, Qt::UserRole + 3);
+        if (a.live)
+            exec_account_->setItemData(i, QColor(ui::colors::NEGATIVE), Qt::ForegroundRole);
+    }
+    const int k = exec_account_->findData(keep);
+    exec_account_->setCurrentIndex(k >= 0 ? k : 0);
+    block.unblock();
+    on_exec_account_changed();
+}
+
+void QuantStudioScreen::on_exec_account_changed() {
+    const bool broker = !exec_account_->currentData().toString().isEmpty();
+    for (QWidget* w : std::initializer_list<QWidget*>{exec_symbol_, exec_exchange_, exec_product_, exec_max_pos_,
+                                                      exec_max_orders_, exec_fractional_})
+        w->setEnabled(broker);
+    const QString typed = exec_exchange_->currentText();
+    exec_exchange_->clear();
+    exec_exchange_->addItems(exec_account_->currentData(Qt::UserRole + 2).toStringList());
+    const QString def = exec_account_->currentData(Qt::UserRole + 3).toString();
+    exec_exchange_->setCurrentText(!typed.isEmpty() && exec_exchange_->findText(typed) >= 0 ? typed : def);
+    update_exec_status();
+}
+
+void QuantStudioScreen::update_exec_status() {
+    if (!exec_status_)
+        return;
+    const bool running = client_->live_running();
+    if (!exec_->armed() || (!running && !exec_->halted() && exec_->executed() == 0)) {
+        exec_status_->setText(exec_account_->currentData().toString().isEmpty()
+                                  ? tr("Execution: local simulation, no orders leave this process.")
+                                  : tr("Execution: %1 (armed when you Go live).").arg(exec_account_->currentText()));
+        flatten_btn_->setEnabled(false);
+        exec_status_->setProperty("state", QStringLiteral("idle"));
+    } else {
+        const auto& c = exec_->config();
+        exec_status_->setText(tr("%1%2 · %3 · run position %4 · strategy wants %5%6")
+                                  .arg(exec_->is_live_account() ? tr("LIVE ") : tr("PAPER "), exec_account_->currentText(),
+                                       c.symbol, QString::number(exec_->executed(), 'g', 10),
+                                       QString::number(exec_->target(), 'g', 10),
+                                       exec_->halted() ? tr(" · HALTED") : QString()));
+        flatten_btn_->setEnabled(std::abs(exec_->executed()) > 0);
+        exec_status_->setProperty("state", exec_->halted() ? QStringLiteral("halted")
+                                                           : (exec_->is_live_account() ? QStringLiteral("live")
+                                                                                       : QStringLiteral("paper")));
+    }
+    exec_status_->style()->unpolish(exec_status_);
+    exec_status_->style()->polish(exec_status_);
+}
+
+void QuantStudioScreen::on_exec_order(const QJsonObject& ev) {
+    // one row per order: a later status of the same order updates its row
+    const QString key = ev.value("key").toString();
+    int row = -1;
+    for (int r = 0; r < live_orders_->rowCount() && !key.isEmpty(); ++r)
+        if (auto* it = live_orders_->item(r, 0); it && it->data(Qt::UserRole).toString() == key) {
+            row = r;
+            break;
+        }
+    if (row < 0) {
+        live_orders_->insertRow(0);
+        row = 0;
+    }
+    int c = 0;
+    auto* time = new QTableWidgetItem(ev.value("time").toString());
+    time->setData(Qt::UserRole, key);
+    live_orders_->setItem(row, c++, time);
+    auto* side = new QTableWidgetItem(ev.value("side").toString());
+    side->setForeground(ev.value("side").toString() == QLatin1String("buy") ? QColor(ui::colors::POSITIVE)
+                                                                            : QColor(ui::colors::NEGATIVE));
+    live_orders_->setItem(row, c++, side);
+    live_orders_->setItem(row, c++, num_item(ev.value("qty"), 4));
+    const QString status = ev.value("status").toString();
+    auto* st = new QTableWidgetItem(status);
+    if (status == tr("filled"))
+        st->setForeground(QColor(ui::colors::POSITIVE));
+    else if (status == tr("rejected") || status == tr("dead") || status == tr("unconfirmed") ||
+             status == tr("not approved") || status == tr("not queued"))
+        st->setForeground(QColor(ui::colors::NEGATIVE));
+    live_orders_->setItem(row, c++, st);
+    live_orders_->setItem(row, c++, ev.value("price").toDouble() > 0 ? num_item(ev.value("price"), 5)
+                                                                    : new QTableWidgetItem(QStringLiteral("—")));
+    live_orders_->setItem(row, c++, new QTableWidgetItem(ev.value("order_id").toString()));
+    live_orders_->setItem(row, c++, new QTableWidgetItem(ev.value("note").toString()));
+    if (live_orders_->rowCount() > 500)
+        live_orders_->setRowCount(500);
 }
 
 void QuantStudioScreen::refresh_live_chart() {
@@ -767,7 +994,7 @@ void QuantStudioScreen::refresh_live_chart() {
         ++colour;
     }
     QsChart::Pane eq;
-    eq.title = tr("Paper equity");
+    eq.title = broker_run_ ? tr("Shadow equity (strategy's own account)") : tr("Paper equity");
     eq.lines.push_back({tr("Equity"), live_equity_, ui::colors::AMBER, false, false});
     QVector<QsChart::Pane> panes{price};
     if (!osc.lines.isEmpty())
@@ -778,7 +1005,13 @@ void QuantStudioScreen::refresh_live_chart() {
 
 void QuantStudioScreen::on_live_event(const QJsonObject& ev) {
     const QString type = ev.value("type").toString();
-    if (type == QLatin1String("tick")) {
+    if (type == QLatin1String("target")) {
+        // broker mode: the strategy's new wanted position (ignored once Stop was pressed)
+        if (broker_run_ && !stopping_)
+            exec_->on_target(ev.value("qty").toDouble(), ev.value("price").toDouble(), ev.value("reason").toString());
+        update_exec_status();
+    } else if (type == QLatin1String("tick")) {
+        exec_->set_reference_price(ev.value("price").toDouble());
         live_quote_->setText(tr("%1  %2   %3").arg(symbol_->text(), num(ev.value("price"), 5),
                                                   ev.value("ts").toString().left(19)));
     } else if (type == QLatin1String("bar")) {
@@ -832,11 +1065,11 @@ void QuantStudioScreen::on_live_event(const QJsonObject& ev) {
         live_fills_->setItem(0, c++, num_item(ev.value("price"), 5));
         live_fills_->setItem(0, c++, num_item(ev.value("commission"), 2));
         live_fills_->setItem(0, c++, new QTableWidgetItem(ev.value("reason").toString()));
-        log(tr("PAPER %1 %2 @ %3 (%4)").arg(ev.value("side").toString(), num(ev.value("qty"), 4),
+        log(tr("%1 %2 %3 @ %4 (%5)").arg(broker_run_ ? tr("SHADOW") : tr("PAPER"),ev.value("side").toString(), num(ev.value("qty"), 4),
                                             num(ev.value("price"), 5), ev.value("reason").toString()));
     } else if (type == QLatin1String("trade")) {
-        log(tr("PAPER trade closed: %1 P&L %2 (%3%)")
-                .arg(ev.value("side").toString(), num(ev.value("pnl")), num(ev.value("return_pct"))));
+        log(tr("%1 trade closed: %2 P&L %3 (%4%)")
+                .arg(broker_run_ ? tr("SHADOW") : tr("PAPER"), ev.value("side").toString(), num(ev.value("pnl")), num(ev.value("return_pct"))));
     } else if (type == QLatin1String("log")) {
         log(QStringLiteral("%1  %2").arg(ev.value("ts").toString(), ev.value("msg").toString()));
     } else if (type == QLatin1String("status")) {
@@ -854,8 +1087,14 @@ void QuantStudioScreen::on_live_event(const QJsonObject& ev) {
 }
 
 void QuantStudioScreen::on_live_finished(const QString& reason) {
-    live_btn_->setText(tr("● Go live (paper)"));
-    live_quote_->setText(tr("Stopped (%1). Paper account only: no order reached a broker.").arg(reason.left(200)));
+    live_btn_->setText(tr("● Go live"));
+    live_btn_->setEnabled(true);
+    exec_account_->setEnabled(true);
+    live_quote_->setText(tr("Stopped (%1).").arg(reason.left(200)));
+    // A pending Flatten keeps going: halted executors still finish closing the run's position.
+    if (broker_run_)
+        exec_->stop();
+    update_exec_status();
     if (reason != QLatin1String("stopped") && reason != QLatin1String("finished"))
         show_error(reason);
 }
