@@ -1,0 +1,320 @@
+"""Tests for Quant Studio. Run: python -m pytest scripts/quant_studio/tests -q"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SCRIPTS))
+
+from quant_studio import Config, Strategy, run_backtest, ta  # noqa: E402
+from quant_studio import analysis, data as qdata, indicators, metrics  # noqa: E402
+from quant_studio.loader import StrategyLoadError, load_strategy  # noqa: E402
+from quant_studio.strategy import LookaheadError  # noqa: E402
+
+NO_COST = Config(capital=10_000, commission_pct=0.0, slippage_bps=0.0)
+
+
+def frame(closes, opens=None, highs=None, lows=None):
+    closes = np.asarray(closes, dtype=float)
+    opens = closes if opens is None else np.asarray(opens, dtype=float)
+    highs = np.maximum(opens, closes) if highs is None else np.asarray(highs, dtype=float)
+    lows = np.minimum(opens, closes) if lows is None else np.asarray(lows, dtype=float)
+    idx = pd.date_range("2024-01-01", periods=len(closes), freq="D")
+    return pd.DataFrame({"open": opens, "high": highs, "low": lows, "close": closes,
+                         "volume": np.ones(len(closes))}, index=idx)
+
+
+class BuyOnBar(Strategy):
+    params = {"entry": 1, "exit": None, "size": None, "sl": None, "tp": None}
+
+    def next(self):
+        if self.i == self.p.entry:
+            self.buy(size=self.p.size, sl=self.p.sl, tp=self.p.tp)
+        if self.p.exit is not None and self.i == self.p.exit:
+            self.exit()
+
+
+# ── engine ───────────────────────────────────────────────────────────────────
+
+def test_market_order_fills_at_next_open():
+    df = frame([10, 11, 12, 13, 14], opens=[10, 10.5, 11.5, 12.5, 13.5])
+    res = run_backtest(df, BuyOnBar, {"entry": 1, "exit": 3, "size": 100}, NO_COST)
+    entry, exit_ = res.fills
+    assert entry["bar"] == 2 and entry["price"] == pytest.approx(11.5)
+    assert exit_["bar"] == 4 and exit_["price"] == pytest.approx(13.5)
+    assert res.trades[0]["pnl"] == pytest.approx(200.0)
+    assert res.stats["final_equity"] == pytest.approx(10_200.0)
+
+
+def test_commission_and_slippage():
+    cfg = Config(capital=10_000, commission_pct=0.001, commission_fixed=1.0, slippage_bps=10)
+    df = frame([10, 10, 10, 10, 10])
+    res = run_backtest(df, BuyOnBar, {"entry": 0, "exit": 2, "size": 100}, cfg)
+    buy_px = 10 * 1.001
+    sell_px = 10 * 0.999
+    comm = 100 * buy_px * 0.001 + 1 + 100 * sell_px * 0.001 + 1
+    expected = (sell_px - buy_px) * 100 - comm
+    assert res.trades[0]["pnl"] == pytest.approx(expected)
+    assert res.stats["final_equity"] == pytest.approx(10_000 + expected)
+
+
+def test_default_size_uses_equity_and_is_affordable():
+    cfg = Config(capital=10_000, commission_pct=0.001, slippage_bps=5)
+    df = frame([50] * 6)
+    res = run_backtest(df, BuyOnBar, {"entry": 0}, cfg)
+    f = res.fills[0]
+    assert f["qty"] * f["price"] + f["commission"] <= 10_000 + 1e-6
+    assert f["qty"] * f["price"] > 9_900
+
+
+def test_stop_loss_fills_at_level_and_gaps_at_open():
+    # long at 100; bar 3 trades through 95 intrabar -> filled at 95
+    df = frame([100, 100, 100, 97, 97], opens=[100, 100, 100, 99, 97], lows=[99, 99, 99, 94, 96])
+    res = run_backtest(df, BuyOnBar, {"entry": 1, "size": 10, "sl": 95}, NO_COST)
+    t = res.trades[0]
+    assert t["exit_reason"] == "stop_loss" and t["exit_price"] == pytest.approx(95)
+    # gap: bar 3 opens at 90, below the stop -> filled at the open
+    df2 = frame([100, 100, 100, 91, 91], opens=[100, 100, 100, 90, 91], lows=[99, 99, 99, 89, 90])
+    t2 = run_backtest(df2, BuyOnBar, {"entry": 1, "size": 10, "sl": 95}, NO_COST).trades[0]
+    assert t2["exit_price"] == pytest.approx(90)
+
+
+def test_take_profit_and_stop_same_bar_assumes_stop():
+    df = frame([100, 100, 100, 100, 100], opens=[100] * 5, highs=[100, 100, 100, 120, 100],
+               lows=[100, 100, 100, 80, 100])
+    t = run_backtest(df, BuyOnBar, {"entry": 1, "size": 1, "sl": 90, "tp": 110}, NO_COST).trades[0]
+    assert t["exit_reason"] == "stop_loss"
+
+
+def test_reverse_from_long_to_short():
+    class Flip(Strategy):
+        def next(self):
+            if self.i == 0:
+                self.buy(size=10)
+            if self.i == 2:
+                self.sell(size=10)
+
+    df = frame([10, 11, 12, 13, 12, 11], opens=[10, 10, 11, 12, 13, 12])
+    res = run_backtest(df, Flip, None, NO_COST)
+    long_t, short_t = res.trades
+    assert long_t["side"] == "long" and long_t["pnl"] == pytest.approx((12 - 10) * 10)
+    assert short_t["side"] == "short" and short_t["exit_reason"] == "end_of_data"
+    assert short_t["pnl"] == pytest.approx((12 - 11) * 10)
+
+
+def test_bare_buy_does_not_pyramid():
+    class Spam(Strategy):
+        def next(self):
+            self.buy()
+
+    res = run_backtest(frame([10] * 10), Spam, None, NO_COST)
+    assert len([f for f in res.fills if f["reason"] == "entry"]) == 1
+
+
+def test_no_shorts_when_disabled():
+    class Short(Strategy):
+        def next(self):
+            if self.i == 1:
+                self.sell(size=5)
+
+    cfg = Config(capital=10_000, commission_pct=0, slippage_bps=0, allow_short=False)
+    assert run_backtest(frame([10] * 5), Short, None, cfg).fills == []
+
+
+def test_lines_cannot_read_the_future():
+    seen = []
+
+    class Peek(Strategy):
+        def init(self):
+            self.s = self.I(ta.sma, self.data.close, 2)
+
+        def next(self):
+            seen.append((self.close[0], self.close[1]))
+            if self.i == 3:
+                with pytest.raises(LookaheadError):
+                    _ = self.close[-1]
+                assert len(self.close.values) == 4
+
+    run_backtest(frame([1, 2, 3, 4, 5]), Peek, None, NO_COST)
+    assert seen[2] == (3.0, 2.0)
+    assert math.isnan(seen[0][1])
+
+
+def test_unknown_param_rejected():
+    with pytest.raises(ValueError):
+        run_backtest(frame([1, 2, 3]), BuyOnBar, {"nope": 1}, NO_COST)
+
+
+# ── indicators ───────────────────────────────────────────────────────────────
+
+def test_sma_ema_rsi_values():
+    s = pd.Series([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=float)
+    assert ta.sma(s, 3).iloc[-1] == pytest.approx(9.0)
+    assert math.isnan(ta.sma(s, 3).iloc[1])
+    assert ta.rsi(s, 3).iloc[-1] == pytest.approx(100.0)   # only gains
+    e = ta.ema(s, 3)
+    assert e.iloc[-1] < 10 and e.iloc[-1] > 8
+
+
+def test_indicators_are_causal():
+    df = qdata.synthetic("CAUSAL", "1d", bars=400)
+    for spec in indicators.describe_all():
+        name = spec["name"]
+        full = indicators.compute(name, df)
+        cut = indicators.compute(name, df.iloc[:300])
+        a = full.iloc[:300] if hasattr(full, "iloc") else full[:300]
+        pd.testing.assert_frame_equal(pd.DataFrame(a).reset_index(drop=True),
+                                      pd.DataFrame(cut).reset_index(drop=True),
+                                      check_exact=False, rtol=1e-9, obj=name)
+
+
+def test_crossover():
+    a = pd.Series([1, 2, 3, 2, 1], dtype=float)
+    b = pd.Series([2, 2, 2, 2, 2], dtype=float)
+    assert indicators.crossover(a, b).tolist() == [False, False, True, False, False]
+    assert indicators.crossunder(a, b).tolist() == [False, False, False, False, True]
+
+
+def test_user_indicator_loading(tmp_path):
+    (tmp_path / "good.py").write_text(
+        "from quant_studio import indicator\n"
+        "@indicator('double_close')\n"
+        "def double_close(close, k=2):\n    return close * k\n")
+    (tmp_path / "bad.py").write_text("raise RuntimeError('boom')\n")
+    errs = indicators.load_user_indicators(tmp_path)
+    assert any("bad.py" in e for e in errs)
+    assert indicators.get("double_close").source == "good.py"
+    out = indicators.compute("double_close", frame([1, 2, 3]), k=3)
+    assert out.tolist() == [3, 6, 9]
+
+
+# ── loader / data / metrics ──────────────────────────────────────────────────
+
+def test_load_strategy_from_code():
+    cls = load_strategy("from quant_studio import Strategy\nclass A(Strategy):\n  pass\n")
+    assert cls.__name__ == "A"
+    with pytest.raises(StrategyLoadError):
+        load_strategy("x = 1\n")
+    with pytest.raises(StrategyLoadError):
+        load_strategy("class (:\n")
+
+
+def test_normalize_and_clip():
+    raw = pd.DataFrame({"Date": ["2024-01-02", "2024-01-01", "2024-01-03"],
+                        "Open": [1, 2, 3], "High": [1, 2, 3], "Low": [1, 2, 3], "Close": [1, 2, 3]})
+    df = qdata.normalize(raw)
+    assert list(df.columns) == qdata.COLUMNS
+    assert df.index.is_monotonic_increasing and df["volume"].eq(0).all()
+    assert len(qdata._clip(df, "2024-01-02", "2024-01-02")) == 1
+
+
+def test_bar_builder():
+    b = qdata.BarBuilder("1m")
+    t0 = pd.Timestamp("2024-01-01 09:30:00")
+    assert b.add({"ts": t0, "price": 10}) is None
+    assert b.add({"ts": t0 + pd.Timedelta(seconds=30), "price": 12}) is None
+    bar = b.add({"ts": t0 + pd.Timedelta(seconds=61), "price": 11})
+    assert bar.name == t0 and bar["high"] == 12 and bar["close"] == 12 and bar["open"] == 10
+
+
+def test_max_drawdown():
+    mdd, length = metrics.max_drawdown(np.array([100, 120, 90, 95, 130]))
+    assert mdd == pytest.approx(-0.25) and length == 2
+
+
+# ── analysis ─────────────────────────────────────────────────────────────────
+
+SMA = """
+from quant_studio import Strategy, ta
+class X(Strategy):
+    params = {"fast": 10, "slow": 30}
+    def init(self):
+        self.f = self.I(ta.sma, self.data.close, self.p.fast)
+        self.s = self.I(ta.sma, self.data.close, self.p.slow)
+    def next(self):
+        if self.crossed_above(self.f, self.s): self.buy()
+        elif self.crossed_below(self.f, self.s): self.exit()
+"""
+
+
+def test_optimize_grid_and_ranking():
+    cls = load_strategy(SMA)
+    df = qdata.synthetic("OPT", "1d", bars=600)
+    out = analysis.optimize(df, cls, {"fast": [5, 10], "slow": {"start": 20, "stop": 40, "step": 10}})
+    assert out["combinations"] == 6
+    scores = [r["score"] for r in out["results"] if r["score"] is not None]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_walk_forward_shapes():
+    cls = load_strategy(SMA)
+    df = qdata.synthetic("WF", "1d", bars=1000)
+    out = analysis.walk_forward(df, cls, folds=3, grid={"fast": [5, 10]})
+    assert len(out["folds"]) == 3
+    oos_starts = [pd.Timestamp(f["oos_start"]) for f in out["folds"]]
+    assert oos_starts == sorted(oos_starts)
+    for f in out["folds"]:
+        assert pd.Timestamp(f["is_end"]) < pd.Timestamp(f["oos_start"])
+    assert len(out["oos_equity"]["t"]) == len(out["oos_equity"]["equity"])
+
+
+def test_monte_carlo_shuffle_keeps_final_return():
+    trades = [{"return_pct": r} for r in (5, -2, 3, -1, 4)]
+    mc = analysis.monte_carlo(trades, 1000, runs=50, method="shuffle")
+    expected = 100 * (np.prod([1.05, 0.98, 1.03, 0.99, 1.04]) - 1)
+    assert mc["return_pct"]["p5"] == pytest.approx(expected, abs=1e-3)
+    assert mc["return_pct"]["p95"] == pytest.approx(expected, abs=1e-3)
+
+
+# ── CLI protocol ─────────────────────────────────────────────────────────────
+
+def _cli(req, tmp_path):
+    env = dict(os.environ, QUANT_STUDIO_HOME=str(tmp_path))
+    p = subprocess.run([sys.executable, str(SCRIPTS / "quant_studio_cli.py")], input=json.dumps(req),
+                       capture_output=True, text=True, env=env, timeout=120)
+    return p
+
+
+def test_cli_backtest_ignores_user_prints(tmp_path):
+    code = SMA.replace("def next(self):", "def next(self):\n        print('noise')")
+    p = _cli({"cmd": "backtest", "code": code, "data": {"source": "synthetic", "symbol": "CLI"}}, tmp_path)
+    out = json.loads(p.stdout)
+    assert out["ok"] is True and "noise" in p.stderr
+    assert len(out["series"]["t"]) == len(out["series"]["equity"])
+
+
+def test_cli_error_is_json(tmp_path):
+    p = _cli({"cmd": "backtest", "code": "x=1", "data": {"source": "synthetic"}}, tmp_path)
+    out = json.loads(p.stdout)
+    assert out["ok"] is False and "Strategy" in out["error"]
+
+
+def test_cli_workspace_seeds_templates(tmp_path):
+    out = json.loads(_cli({"cmd": "workspace"}, tmp_path).stdout)
+    assert "sma_cross.py" in out["strategies"]
+    assert any(i["name"] == "squeeze" for i in out["indicators"])
+    assert out["indicator_errors"] == []
+
+
+def test_templates_all_run(tmp_path):
+    _cli({"cmd": "workspace"}, tmp_path)
+    for f in sorted((tmp_path / "strategies").glob("*.py")):
+        out = json.loads(_cli({"cmd": "backtest", "path": str(f),
+                               "data": {"source": "synthetic", "symbol": "T"}}, tmp_path).stdout)
+        assert out["ok"], (f.name, out.get("error"))
+
+
+def test_cli_live_streams_events(tmp_path):
+    p = _cli({"cmd": "live", "code": SMA, "params": {"fast": 3, "slow": 8}, "tick_speed": 0,
+              "data": {"source": "synthetic", "symbol": "LIVE", "timeframe": "1m"}, "max_bars": 15}, tmp_path)
+    events = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+    kinds = [e["type"] for e in events]
+    assert kinds.count("bar") == 15 and kinds[-1] == "stopped"
