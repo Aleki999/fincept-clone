@@ -15,7 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 from quant_studio import Config, Strategy, run_backtest, ta  # noqa: E402
-from quant_studio import analysis, data as qdata, indicators, metrics  # noqa: E402
+from quant_studio import analysis, data as qdata, indicators, metrics, paths  # noqa: E402
 from quant_studio.loader import StrategyLoadError, load_strategy  # noqa: E402
 from quant_studio.strategy import LookaheadError  # noqa: E402
 
@@ -589,3 +589,126 @@ def test_normalize_and_resample_keep_carry():
     df = qdata.normalize(_flat_bars(10).reset_index().rename(columns={"index": "date"}))
     assert "carry" in df.columns
     assert "carry" in qdata.resample(df, "1w").columns
+
+
+# ── forward tests (paper trading on bars after a start date) ────────────────
+
+from quant_studio import forward  # noqa: E402
+
+BUY_EVERY_10 = '''
+from quant_studio import Strategy
+class Every10(Strategy):
+    params = {"n": 10}
+    def next(self):
+        if self.i % self.p.n == 0:
+            self.sell() if self.position.is_long else self.buy()
+'''
+
+
+def _daily(n=600, end="2026-03-02"):
+    return qdata.synthetic("FWD", "1d", end=end, bars=n)
+
+
+def test_forward_trades_only_after_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_STUDIO_HOME", str(tmp_path))
+    bars = _daily()
+    started = bars.index[-30] + pd.Timedelta(hours=6)       # mid-day, 30 bars before the end
+    rec = forward.start(BUY_EVERY_10, {"source": "csv", "symbol": "FWD", "timeframe": "1d"}, None,
+                        {"capital": 10_000, "slippage_bps": 0, "commission_pct": 0}, now=started)
+    out = forward.update(rec["id"], BUY_EVERY_10, now=bars.index[-1] + pd.Timedelta(days=1, hours=1), bars=bars)
+    f = out["forward"]
+    # the bar that was forming at the start is the first live one: its close came after the start
+    assert f["first_live_bar"] == str(bars.index[-30])
+    assert f["bars_live"] == 30
+    assert out["trades"] and all(pd.Timestamp(t["entry_time"]) > bars.index[-30] for t in out["trades"])
+    assert not f["code_changed"]
+    assert len(rec := forward.load(rec["id"]))  # saved
+    assert rec["history"][-1]["last_bar"] == str(bars.index[-1])
+
+
+def test_forward_ignores_forming_bar_and_reports_pending(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_STUDIO_HOME", str(tmp_path))
+    bars = _daily()
+    rec = forward.start(BUY_EVERY_10, {"source": "csv", "symbol": "FWD", "timeframe": "1d"}, None, {},
+                        now=bars.index[-25])
+    # 'now' is inside the last bar: that bar is still forming and must be left out
+    out = forward.update(rec["id"], BUY_EVERY_10 + "\n# edited", now=bars.index[-1] + pd.Timedelta(hours=3), bars=bars)
+    f = out["forward"]
+    assert f["last_bar"] == str(bars.index[-2]) and f["next_bar_opens"] == str(bars.index[-1])
+    assert f["code_changed"]
+    # deterministic: the same bars give the same answer, and no new history line
+    n_hist = len(forward.load(rec["id"])["history"])
+    again = forward.update(rec["id"], None, now=bars.index[-1] + pd.Timedelta(hours=3), bars=bars)
+    assert again["forward"]["equity"] == f["equity"] and len(forward.load(rec["id"])["history"]) == n_hist
+    # a decision at the last complete bar shows up as an order for the next open
+    i_last = len(bars) - 2
+    if i_last % 10 == 0:
+        assert f["pending"]
+
+
+def test_forward_refuses_duplicates_and_synthetic(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_STUDIO_HOME", str(tmp_path))
+    spec = {"source": "csv", "symbol": "FWD", "timeframe": "1d"}
+    forward.start(BUY_EVERY_10, spec, None, {})
+    with pytest.raises(forward.ForwardError, match="already runs"):
+        forward.start(BUY_EVERY_10, spec, None, {})
+    forward.start(BUY_EVERY_10, spec, {"n": 5}, {}, replace=True)
+    assert forward.list_records()[0]["id"] == forward.record_id("Every10", spec)
+    with pytest.raises(forward.ForwardError, match="synthetic"):
+        forward.start(BUY_EVERY_10, {"source": "synthetic", "symbol": "X", "timeframe": "1d"}, None, {})
+
+
+def test_cli_forward_roundtrip(tmp_path):
+    bars = qdata.synthetic("LIB", "1d", end=str(pd.Timestamp.now().normalize().date()), bars=500)
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    bars.to_csv(tmp_path / "data" / "LIB_1d.csv", index_label="timestamp")
+    req = {"code": BUY_EVERY_10, "data": {"source": "csv", "symbol": "LIB", "timeframe": "1d"}, "config": {}}
+    none = json.loads(_cli({"cmd": "forward_update", **req}, tmp_path).stdout)
+    assert none["ok"] and none["exists"] is False
+    started = json.loads(_cli({"cmd": "forward_start", **req}, tmp_path).stdout)
+    assert started["ok"], started.get("error")
+    assert started["forward"]["bars_live"] <= 1
+    upd = json.loads(_cli({"cmd": "forward_update", **req}, tmp_path).stdout)
+    assert upd["ok"] and upd["exists"] and upd["forward"]["id"] == started["forward"]["id"]
+    lst = json.loads(_cli({"cmd": "forward_list"}, tmp_path).stdout)
+    assert len(lst["tests"]) == 1
+    dup = json.loads(_cli({"cmd": "forward_start", **req}, tmp_path).stdout)
+    assert not dup["ok"] and "already runs" in dup["error"]
+
+
+def test_live_warmup_drops_forming_bar(monkeypatch):
+    from quant_studio import live as qlive
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    idx = pd.date_range(end=now.normalize(), periods=50, freq="D")       # last bar = today, still forming
+    df = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0.0}, index=idx)
+    monkeypatch.setattr(qdata, "load", lambda *a, **k: df)
+    s = qlive.LiveSession(_strategy_cls_for_live(), source="yahoo", symbol="X", timeframe="1d", emit=lambda e: None)
+    h = s._history()
+    assert h.index[-1] == idx[-2]
+
+
+def _strategy_cls_for_live():
+    class Noop(Strategy):
+        def next(self):
+            pass
+    return Noop
+
+
+def test_new_templates_reach_existing_workspace_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_STUDIO_HOME", str(tmp_path))
+    strat = tmp_path / "strategies"
+    strat.mkdir(parents=True)
+    # a workspace from before tracking: some original templates, one deleted by the user
+    (strat / "sma_cross.py").write_text("# mine")
+    paths.ensure_workspace()
+    names = {p.name for p in strat.glob("*.py")}
+    assert "fx_carry.py" in names                       # a newer template arrives
+    assert "rsi_reversion.py" not in names              # an original one the user had deleted stays gone
+    assert (strat / "sma_cross.py").read_text() == "# mine"   # never overwritten
+    (strat / "fx_carry.py").unlink()
+    paths.ensure_workspace()
+    assert not (strat / "fx_carry.py").exists()         # deleted after seeding: stays deleted
+    fresh = tmp_path / "fresh"
+    monkeypatch.setenv("QUANT_STUDIO_HOME", str(fresh))
+    paths.ensure_workspace()
+    assert (fresh / "strategies" / "sma_cross.py").exists() and (fresh / "strategies" / "fx_carry.py").exists()

@@ -23,6 +23,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -274,11 +275,23 @@ QWidget* QuantStudioScreen::build_toolbar() {
     opt_btn_ = make_button(tr("Optimize"), tr("Sweep the parameter ranges in the Parameters panel"), bar);
     wf_btn_ = make_button(tr("Walk-forward"), tr("Optimise in-sample, test out-of-sample, fold by fold"), bar);
     mc_btn_ = make_button(tr("Monte Carlo"), tr("Resample the backtest's trades to see the spread of outcomes"), bar);
+    fwd_btn_ = make_button(tr("Forward test"),
+                           tr("Paper trade the strategy on every bar that completes from today: nothing has to stay "
+                              "running, each update replays the new bars"),
+                           bar);
+    {
+        auto* m = new QMenu(fwd_btn_);
+        m->addAction(tr("Update / start forward test"), this, &QuantStudioScreen::run_forward);
+        m->addAction(tr("Start over with the current code…"), this, [this] { start_forward(true); });
+        m->addSeparator();
+        m->addAction(tr("Delete forward test…"), this, &QuantStudioScreen::delete_forward);
+        fwd_btn_->setMenu(m);
+    }
     live_btn_ = make_button(tr("● Go live"), tr("Run the strategy on the live feed; orders go where LIVE EXECUTION says"), bar);
     cancel_btn_ = make_button(tr("Cancel"), tr("Stop the running job"), bar);
     cancel_btn_->setEnabled(false);
     auto* import_btn = make_button(tr("Import data"), tr("Download the source/symbol/timeframe/range above into the local data library"), bar);
-    for (auto* b : {run_btn_, opt_btn_, wf_btn_, mc_btn_, live_btn_, cancel_btn_, import_btn})
+    for (auto* b : {run_btn_, opt_btn_, wf_btn_, mc_btn_, fwd_btn_, live_btn_, cancel_btn_, import_btn})
         r2->addWidget(b);
     connect(run_btn_, &QPushButton::clicked, this, &QuantStudioScreen::run_primary);
     connect(opt_btn_, &QPushButton::clicked, this, &QuantStudioScreen::run_optimize);
@@ -943,6 +956,7 @@ void QuantStudioScreen::on_tab_changed(int) {
     opt_btn_->setEnabled(!ind);
     wf_btn_->setEnabled(!ind);
     mc_btn_->setEnabled(!ind);
+    fwd_btn_->setEnabled(!ind);
     live_btn_->setEnabled(!ind || client_->live_running());
     run_btn_->setText(ind ? tr("▶ Preview") : tr("▶ Run"));
     if (ind) {

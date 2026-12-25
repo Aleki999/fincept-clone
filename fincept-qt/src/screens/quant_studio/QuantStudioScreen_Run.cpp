@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QGridLayout>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -263,6 +264,7 @@ void QuantStudioScreen::set_busy(bool busy, const QString& label) {
     opt_btn_->setEnabled(!busy && !ind);
     wf_btn_->setEnabled(!busy && !ind);
     mc_btn_->setEnabled(!busy && !ind);
+    fwd_btn_->setEnabled(!busy && !ind);
     cancel_btn_->setEnabled(busy);
     progress_->setVisible(busy);
     progress_->setRange(0, 0); // indeterminate until the first PROGRESS line
@@ -299,6 +301,147 @@ void QuantStudioScreen::show_error(const QString& error) {
             ed->set_error_line(line);
 }
 
+// ── forward test ─────────────────────────────────────────────────────────────
+
+void QuantStudioScreen::run_forward() {
+    if (!current_editor() || current_is_indicator()) {
+        show_error(tr("Open a strategy to forward test."));
+        return;
+    }
+    stash_params();
+    QJsonObject req = base_request(QStringLiteral("forward_update"));
+    start_job(Job::Forward, req, tr("Updating the forward test of %1 on %2 %3…")
+                                     .arg(QFileInfo(current_path()).fileName(), symbol_->text(),
+                                          timeframe_->currentText()));
+}
+
+void QuantStudioScreen::start_forward(bool replace) {
+    if (!current_editor() || current_is_indicator()) {
+        show_error(tr("Open a strategy to forward test."));
+        return;
+    }
+    if (source_->currentData().toString() == QLatin1String("synthetic")) {
+        show_error(tr("A forward test needs real prices: pick Yahoo Finance, Interactive Brokers, LSE Data or the "
+                      "local data library as the source."));
+        return;
+    }
+    stash_params();
+    QStringList params;
+    const QJsonObject pv = param_values();
+    for (auto it = pv.begin(); it != pv.end(); ++it)
+        params << QStringLiteral("%1=%2").arg(it.key(), it.value().toVariant().toString());
+    const QString strategy = strategy_name_.isEmpty() ? QFileInfo(current_path()).completeBaseName() : strategy_name_;
+    QMessageBox box(QMessageBox::Question, replace ? tr("Start the forward test over?") : tr("Start a forward test?"),
+                    QString(), QMessageBox::NoButton, this);
+    box.setTextFormat(Qt::RichText);
+    box.setText(
+        tr("<p>Paper trade <b>%1</b> on <b>%2 %3</b> (%4) from now on.</p>"
+           "<p>The code, parameters (%5), capital %6 and costs (%7 bps commission, %8 bps slippage) are "
+           "<b>locked</b> now. Every bar that completes after this moment is traded by the backtest's rules: "
+           "decide at the close, fill at the next open. Earlier bars only warm the indicators up.</p>"
+           "<p>Nothing has to stay running: choose <i>Update</i> whenever you like and it replays the new bars. "
+           "Editing the file later does not change the test.</p>%9")
+            .arg(strategy.toHtmlEscaped(), symbol_->text().toHtmlEscaped(), timeframe_->currentText(),
+                 source_->currentText().toHtmlEscaped(),
+                 params.isEmpty() ? tr("defaults") : params.join(QStringLiteral(", ")).toHtmlEscaped(),
+                 QLocale().toString(capital_->value(), 'f', 0), QString::number(commission_bps_->value()),
+                 QString::number(slippage_bps_->value()),
+                 replace ? tr("<p><b>This replaces the existing forward test and its record.</b></p>") : QString()));
+    auto* go = box.addButton(replace ? tr("Start over") : tr("Start forward test"), QMessageBox::AcceptRole);
+    box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    if (box.clickedButton() != go)
+        return;
+    QJsonObject req = base_request(QStringLiteral("forward_start"));
+    req.insert("replace", replace);
+    start_job(Job::ForwardStart, req, tr("Starting a forward test of %1 on %2…").arg(strategy, symbol_->text()));
+}
+
+void QuantStudioScreen::delete_forward() {
+    if (!current_editor() || current_is_indicator())
+        return;
+    stash_params();
+    // find this strategy + instrument's test first, then confirm by name
+    QJsonObject look = base_request(QStringLiteral("forward_update"));
+    client_->request(look, [this](bool ok, const QJsonObject& res, const QString& error) {
+        if (!ok) {
+            show_error(error);
+            return;
+        }
+        const QString id = res.value("id").toString().isEmpty() ? res.value("forward").toObject().value("id").toString()
+                                                                 : res.value("id").toString();
+        if (!res.value("exists").toBool()) {
+            status_->setText(tr("No forward test for this strategy on %1 %2.").arg(symbol_->text(),
+                                                                                   timeframe_->currentText()));
+            return;
+        }
+        if (QMessageBox::question(this, tr("Delete forward test"),
+                                  tr("Delete the forward test %1 and its record? This cannot be undone.").arg(id),
+                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+        client_->request(QJsonObject{{"cmd", "forward_remove"}, {"id", id}},
+                         [this, id](bool ok2, const QJsonObject&, const QString& err2) {
+                             if (!ok2) {
+                                 show_error(err2);
+                                 return;
+                             }
+                             log(tr("Forward test %1 deleted.").arg(id));
+                             status_->setText(tr("Forward test deleted."));
+                         });
+    });
+}
+
+void QuantStudioScreen::render_forward(const QJsonObject& res) {
+    render_backtest(res);
+    const QJsonObject f = res.value("forward").toObject();
+    const QJsonObject s = res.value("stats").toObject();
+    const QJsonObject pos = f.value("position").toObject();
+    forward_id_ = f.value("id").toString();
+    const QString since = f.value("started").toString().left(16);
+    const double qty = pos.value("qty").toDouble();
+    const QString pos_txt = qty == 0 ? tr("flat")
+                                     : tr("%1 %2 @ %3 (open P&L %4)")
+                                           .arg(qty > 0 ? tr("long") : tr("short"), num(std::abs(qty), 2),
+                                                num(pos.value("avg_price"), 5), num(pos.value("unrealised"), 2));
+    QStringList next;
+    for (const auto& v : f.value("pending").toArray()) {
+        const QJsonObject o = v.toObject();
+        QString what = o.value("kind").toString() == QLatin1String("close") ? tr("close the position")
+                                                                            : o.value("side").toString().toUpper();
+        if (o.value("kind").toString() != QLatin1String("close")) {
+            if (!o.value("qty").isNull())
+                what += tr(" %1 units").arg(num(o.value("qty"), 2));
+            else if (!o.value("pct").isNull())
+                what += tr(" %1× equity").arg(num(o.value("pct"), 2));
+            if (!o.value("sl").isNull())
+                what += tr(", stop %1").arg(num(o.value("sl"), 5));
+            if (!o.value("tp").isNull())
+                what += tr(", target %1").arg(num(o.value("tp"), 5));
+        }
+        next << what;
+    }
+    const QString next_txt = next.isEmpty() ? tr("no order") : next.join(QStringLiteral("; "));
+    headline_->setText(tr("FORWARD TEST %1 on %2 %3 since %4 — paper equity %5 (%6%) · %7 live bars · %8 · next "
+                          "open (%9): %10")
+                           .arg(f.value("strategy").toString(), res.value("symbol").toString(),
+                                res.value("timeframe").toString(), since, num(f.value("equity"), 0),
+                                num(s.value("total_return_pct")), num(f.value("bars_live"), 0), pos_txt,
+                                f.value("next_bar_opens").toString().left(16), next_txt));
+    status_->setText(tr("Forward test: last complete bar %1 · next open %2: %3")
+                         .arg(f.value("last_bar").toString().left(16), f.value("next_bar_opens").toString().left(16),
+                              next_txt));
+    log(tr("Forward test %1: equity %2, %3, next open: %4")
+            .arg(forward_id_, num(f.value("equity"), 2), pos_txt, next_txt));
+    if (f.value("bars_live").toInt() == 0)
+        log(tr("No bar has completed since the start yet. Update again after the next %1 bar closes.")
+                .arg(res.value("timeframe").toString()));
+    if (f.value("code_changed").toBool())
+        log(tr("The strategy file changed since this forward test started. The test keeps trading the locked copy; "
+               "use Start over to test the edited version."),
+            true);
+}
+
 void QuantStudioScreen::on_reply(Job job, bool ok, const QJsonObject& res, const QString& error) {
     finish_job();
     status_->setStyleSheet(QString());
@@ -323,6 +466,15 @@ void QuantStudioScreen::on_reply(Job job, bool ok, const QJsonObject& res, const
         break;
     case Job::Indicator:
         render_indicator(res);
+        break;
+    case Job::Forward:
+        if (!res.value("exists").toBool(true)) {
+            start_forward(false); // none yet for this strategy + instrument: offer to start one
+            break;
+        }
+        [[fallthrough]];
+    case Job::ForwardStart:
+        render_forward(res);
         break;
     case Job::Import:
         status_->setText(tr("Imported %1 bars into %2").arg(res.value("bars").toInt())

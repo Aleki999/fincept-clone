@@ -65,7 +65,7 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     void changeEvent(QEvent* e) override;
 
   private:
-    enum class Job { None, Backtest, Optimize, WalkForward, MonteCarlo, Indicator, Import, Inspect };
+    enum class Job { None, Backtest, Optimize, WalkForward, MonteCarlo, Indicator, Import, Inspect, Forward, ForwardStart };
 
     // ── build (QuantStudioScreen.cpp) ────────────────────────────────────────
     void build_ui();
@@ -103,6 +103,11 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     void run_optimize();
     void run_walkforward();
     void run_montecarlo();
+    // forward test (paper trading on bars that close after the start)
+    void run_forward();
+    void start_forward(bool replace);
+    void delete_forward();
+    void render_forward(const QJsonObject& res);
     void run_indicator_preview();
     void import_data();
     void toggle_live();
@@ -164,6 +169,8 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     QPushButton* opt_btn_ = nullptr;
     QPushButton* wf_btn_ = nullptr;
     QPushButton* mc_btn_ = nullptr;
+    QPushButton* fwd_btn_ = nullptr;
+    QString forward_id_; // the forward test last shown
     QPushButton* live_btn_ = nullptr;
     QPushButton* cancel_btn_ = nullptr;
     QProgressBar* progress_ = nullptr;

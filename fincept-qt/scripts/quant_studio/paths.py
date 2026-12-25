@@ -53,13 +53,43 @@ def runs_dir() -> Path:
     return _sub("runs")
 
 
+def forward_dir() -> Path:
+    """Forward (paper) tests: one JSON record per locked strategy + instrument."""
+    return _sub("forward")
+
+
+# Templates that shipped before seeding was tracked: a workspace made then already had the
+# chance to receive them, so a missing one was deleted on purpose and is not copied back.
+_FIRST_TEMPLATES = {
+    "strategies": {"bollinger_reversion.py", "custom_indicator_demo.py", "donchian_breakout.py",
+                   "rsi_reversion.py", "sma_cross.py"},
+    "indicators": {"squeeze.py", "vol_adjusted_momentum.py"},
+}
+
+
 def ensure_workspace() -> Path:
-    """Create the workspace and seed it with the templates on first use."""
+    """Create the workspace and copy each template into it once.
+
+    ``.templates_seeded`` in each folder lists the templates already offered, so
+    new templates arrive with updates while one the user deleted stays deleted.
+    """
     r = root()
     for kind in ("strategies", "indicators"):
         dest = _sub(kind)
-        if any(dest.glob("*.py")):
-            continue
+        marker = dest / ".templates_seeded"
+        if marker.is_file():
+            seen = set(marker.read_text().split())
+        elif any(dest.glob("*.py")):
+            seen = set(_FIRST_TEMPLATES[kind])          # workspace from before tracking
+        else:
+            seen = set()
+        new = []
         for src in sorted((TEMPLATES / kind).glob("*.py")):
-            shutil.copy2(src, dest / src.name)
+            if src.name in seen:
+                continue
+            if not (dest / src.name).exists():
+                shutil.copy2(src, dest / src.name)
+            new.append(src.name)
+        if new or not marker.is_file():
+            marker.write_text("\n".join(sorted(seen | set(new))) + "\n")
     return r

@@ -220,6 +220,48 @@ def cmd_live(req: dict) -> dict:
     return {}
 
 
+def cmd_forward_start(req: dict) -> dict:
+    """Lock the strategy, parameters, instrument and costs; start paper trading from now."""
+    from quant_studio import forward
+    d = dict(req.get("data") or {})
+    d.pop("start", None)
+    d.pop("end", None)
+    try:
+        rec = forward.start(req.get("code", ""), d, req.get("params"), req.get("config") or {},
+                            req.get("class_name"), req.get("filename", "<strategy>"), bool(req.get("replace")))
+    except forward.ForwardError as exc:
+        raise qdata.DataError(str(exc)) from exc
+    return forward.update(rec["id"], req.get("code"))
+
+
+def cmd_forward_update(req: dict) -> dict:
+    """Replay a forward test over the bars completed since it started."""
+    from quant_studio import forward
+    rid = req.get("id")
+    if not rid:
+        cls = _strategy(req)
+        d = {k: v for k, v in (req.get("data") or {}).items() if k in ("source", "symbol", "timeframe", "gateway", "exchange", "path") and v}
+        rid = forward.record_id(cls.__name__, d)
+    if forward.load(rid) is None:
+        return {"exists": False, "id": rid}
+    try:
+        out = forward.update(rid, req.get("code"))
+    except forward.ForwardError as exc:
+        raise qdata.DataError(str(exc)) from exc
+    out["exists"] = True
+    return out
+
+
+def cmd_forward_list(req: dict) -> dict:
+    from quant_studio import forward
+    return {"tests": forward.list_records()}
+
+
+def cmd_forward_remove(req: dict) -> dict:
+    from quant_studio import forward
+    return {"removed": forward.remove(req.get("id", ""))}
+
+
 def cmd_ibkr_resolve(req: dict) -> dict:
     """{symbol, exchange?, gateway?} -> the IBKR contract (conid, EXCHANGE:SYMBOL:CONID)."""
     from quant_studio import ibkr as _ib
@@ -234,6 +276,8 @@ COMMANDS = {
     "workspace": cmd_workspace, "backtest": cmd_backtest, "optimize": cmd_optimize,
     "walkforward": cmd_walkforward, "montecarlo": cmd_montecarlo, "indicator": cmd_indicator,
     "import": cmd_import, "live": cmd_live, "inspect": cmd_inspect, "ibkr_resolve": cmd_ibkr_resolve,
+    "forward_start": cmd_forward_start, "forward_update": cmd_forward_update,
+    "forward_list": cmd_forward_list, "forward_remove": cmd_forward_remove,
 }
 
 

@@ -178,7 +178,8 @@ def yahoo(symbol: str, timeframe: str = "1d", start: Optional[str] = None,
         if end:
             kw["end"] = (pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     else:
-        kw["period"] = "max" if timeframe in ("1d", "1w") else "60d"
+        # Yahoo serves 1-minute bars for about the last 7 days only, hourly for ~2 years
+        kw["period"] = {"1d": "max", "1w": "max", "1m": "7d", "1h": "730d", "4h": "730d"}.get(timeframe, "60d")
     raw = yf.download(symbol, **kw)
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)

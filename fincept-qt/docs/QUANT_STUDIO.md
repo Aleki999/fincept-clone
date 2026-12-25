@@ -215,6 +215,18 @@ Symbols can be written `RY.TO` (Yahoo style: `.TO` TSX, `.V` TSX Venture), `TSX:
 
 Quant Studio runs your code in a Python process that receives only `LSE_API_KEY`. No other stored credential reaches strategy code.
 
+## Forward test (paper trading daily strategies)
+
+A forward test paper trades a strategy on the bars that complete **after** you start it. It suits daily and other slow strategies, where a live session would have to stay open for weeks.
+
+1. Open the strategy, set the source, symbol, timeframe, capital and costs, then choose **Forward test › Update / start forward test**. If none exists for this strategy and instrument, you are asked to start one.
+2. Starting locks the code, parameters, instrument, capital and costs. Editing the file afterwards does not change the test; Quant Studio warns you if the file differs, and **Start over** replaces the test with the current version.
+3. Choose **Update** whenever you like. It downloads the bars, leaves out the bar still forming, and replays the locked strategy by the backtest's rules: decide at a bar's close, fill at the next open, stops checked within each bar. Bars before the start only warm the indicators up; their signals are not traded.
+
+The results fill the usual Overview, Chart and Trades tabs. The headline gives the paper equity, the open position and the order the strategy wants at the next open, which you can place by hand at a broker if you like. Nothing needs to stay running, and restarts lose nothing.
+
+Each test is a file in `<workspace>/forward/`. Every update that sees a new bar or a different equity adds a line to its history, so if the data source later revises past prices, the change shows up against what was reported before. Synthetic data cannot be forward tested.
+
 ## Live
 
 **Go live** does the following:

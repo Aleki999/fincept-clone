@@ -87,6 +87,11 @@ class LiveSession:
                 df = qdata.synthetic(self.symbol, self.timeframe, bars=self.warmup_bars)
             else:
                 df = qdata.load(self.source, self.symbol, self.timeframe, exchange=self.exchange)
+            # a last bar whose period has not ended yet is still forming: the live feed builds it
+            step = qdata.TIMEFRAMES.get(self.timeframe)
+            now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+            while self.source != "synthetic" and step is not None and len(df) and df.index[-1] + step > now:
+                df = df.iloc[:-1]
             return df.iloc[-self.warmup_bars:]
         except Exception as exc:  # noqa: BLE001 - live can start cold
             self.emit({"type": "status", "msg": f"no warm-up history ({exc}); starting cold"})
