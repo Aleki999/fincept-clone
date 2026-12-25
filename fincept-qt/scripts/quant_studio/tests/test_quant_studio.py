@@ -409,3 +409,135 @@ def test_live_rejects_unknown_execution():
     from quant_studio.live import LiveSession
     with pytest.raises(ValueError):
         LiveSession(BuyThirdBar, "synthetic", "T", "1m", execution="real")
+
+
+# ── Interactive Brokers (fake Client Portal Gateway on 127.0.0.1) ───────────
+
+import http.server  # noqa: E402
+import threading  # noqa: E402
+import urllib.parse as _up  # noqa: E402
+
+from quant_studio import ibkr  # noqa: E402
+
+_RY = [
+    {"conid": "1234", "symbol": "RY", "description": "TSE", "companyName": "ROYAL BANK OF CANADA",
+     "sections": [{"secType": "STK"}]},
+    {"conid": "5678", "symbol": "RY", "description": "NYSE", "companyName": "ROYAL BANK OF CANADA",
+     "sections": [{"secType": "STK"}, {"secType": "OPT"}]},
+    {"conid": "999", "symbol": "RYX", "description": "NASDAQ", "companyName": "OTHER", "sections": []},
+]
+
+
+class _FakeGateway(http.server.BaseHTTPRequestHandler):
+    calls: list = []
+    logged_in = True
+    snapshot_n = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        u = _up.urlsplit(self.path)
+        q = dict(_up.parse_qsl(u.query))
+        type(self).calls.append((u.path, q))
+        if not type(self).logged_in:
+            self.send_response(401); self.end_headers(); return
+        if u.path == "/v1/api/iserver/accounts":
+            body = {"accounts": ["DU123"]}
+        elif u.path == "/v1/api/iserver/secdef/search":
+            body = [r for r in _RY if q.get("symbol") in ("RY",)]
+        elif u.path == "/v1/api/iserver/marketdata/history":
+            t0 = 1_700_000_000_000
+            body = {"data": [{"t": t0 + i * 86_400_000, "o": 100 + i, "h": 101 + i, "l": 99 + i,
+                              "c": 100.5 + i, "v": 1000} for i in range(300)]}
+        elif u.path == "/v1/api/iserver/marketdata/snapshot":
+            n = type(self).snapshot_n
+            type(self).snapshot_n += 1
+            # first answer has no fields yet, then a previous-close value, then live prices
+            body = [{}] if n == 0 else [{"31": "C120.00"}] if n == 1 else [{"31": f"{121 + n}", "84": "120.9", "86": "121.1"}]
+        else:
+            self.send_response(404); self.end_headers(); return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture
+def fake_gw():
+    _FakeGateway.calls = []
+    _FakeGateway.logged_in = True
+    _FakeGateway.snapshot_n = 0
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _FakeGateway)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def test_ibkr_parse_symbol_spellings():
+    assert ibkr.parse_symbol("RY.TO") == {"symbol": "RY", "exchange": "TSX", "conid": None}
+    assert ibkr.parse_symbol("tsx:ry") == {"symbol": "RY", "exchange": "TSX", "conid": None}
+    assert ibkr.parse_symbol("NASDAQ:AAPL:265598") == {"symbol": "AAPL", "exchange": "NASDAQ", "conid": 265598}
+    assert ibkr.parse_symbol("SHOP", "nasdaq") == {"symbol": "SHOP", "exchange": "NASDAQ", "conid": None}
+
+
+def test_ibkr_rejects_remote_gateway():
+    with pytest.raises(ibkr.IBKRError):
+        ibkr.Gateway("https://example.com:5000")
+    with pytest.raises(ibkr.IBKRError):
+        ibkr.set_gateway("http://10.0.0.5:5000")
+
+
+def test_ibkr_resolve_picks_the_listing(fake_gw):
+    gw = ibkr.Gateway(fake_gw)
+    tsx = ibkr.resolve("RY", "TSX", gw)
+    assert tsx["conid"] == 1234 and tsx["broker_symbol"] == "TSX:RY:1234"
+    assert ibkr.resolve("RY.TO", None, gw)["conid"] == 1234
+    assert ibkr.resolve("RY", "NYSE", gw)["broker_symbol"] == "NYSE:RY:5678"
+    with pytest.raises(ibkr.IBKRError, match="several listings"):
+        ibkr.resolve("RY", None, gw)            # ambiguous without an exchange
+    with pytest.raises(ibkr.IBKRError, match="not listed on NASDAQ"):
+        ibkr.resolve("RY", "NASDAQ", gw)
+    # a conid already given needs no lookup
+    n = len(_FakeGateway.calls)
+    assert ibkr.resolve("TSX:RY:1234", None, gw)["conid"] == 1234 and len(_FakeGateway.calls) == n
+
+
+def test_ibkr_not_logged_in_and_not_running(fake_gw):
+    _FakeGateway.logged_in = False
+    with pytest.raises(ibkr.IBKRError, match="not logged in"):
+        ibkr.resolve("RY", "TSX", ibkr.Gateway(fake_gw))
+    with pytest.raises(ibkr.IBKRError, match="not reachable"):
+        ibkr.resolve("RY", "TSX", ibkr.Gateway("http://127.0.0.1:9", timeout=2))
+
+
+def test_ibkr_history_through_data_load(fake_gw):
+    df = qdata.load("ibkr", "RY", "1d", gateway=fake_gw, exchange="TSX")
+    assert len(df) == 300 and list(df.columns) == qdata.COLUMNS
+    assert df["close"].iloc[0] == 100.5
+    hist = [q for p, q in _FakeGateway.calls if p.endswith("/history")][0]
+    assert hist["conid"] == "1234" and hist["bar"] == "1d"
+    assert ("/v1/api/iserver/accounts", {}) in _FakeGateway.calls   # primed before market data
+
+
+def test_ibkr_ticks_skip_non_live_prices(fake_gw):
+    clock = iter(pd.date_range("2026-01-05 14:30", periods=50, freq="s"))
+    feed = ibkr.ticks("RY.TO", gateway=ibkr.Gateway(fake_gw), now=lambda: next(clock), sleep=lambda s: None)
+    first = next(feed)
+    assert first["price"] == 123.0 and first["bid"] == 120.9 and first["ask"] == 121.1
+    assert _FakeGateway.snapshot_n == 3          # the empty and the 'C' (closed) answers were skipped
+
+
+def test_cli_ibkr_resolve_and_backtest(tmp_path, fake_gw):
+    out = json.loads(_cli({"cmd": "ibkr_resolve", "symbol": "RY", "exchange": "TSX", "gateway": fake_gw},
+                          tmp_path).stdout)
+    assert out["ok"] and out["broker_symbol"] == "TSX:RY:1234"
+    bt = json.loads(_cli({"cmd": "backtest", "code": SMA, "params": {"fast": 3, "slow": 8},
+                          "data": {"source": "ibkr", "symbol": "RY.TO", "timeframe": "1d", "gateway": fake_gw}},
+                         tmp_path).stdout)
+    assert bt["ok"], bt.get("error")
+    bad = json.loads(_cli({"cmd": "ibkr_resolve", "symbol": "RY", "gateway": "https://evil.example:5000"},
+                          tmp_path).stdout)
+    assert not bad["ok"] and "localhost" in bad["error"]

@@ -209,18 +209,31 @@ def cmd_live(req: dict) -> dict:
     cls = _strategy(req)
     d = req.get("data") or {}
     tf = d.get("timeframe", "1m")
+    if d.get("gateway"):
+        from quant_studio import ibkr as _ib
+        _ib.set_gateway(d["gateway"])
     sess = LiveSession(cls, d.get("source", "synthetic"), d.get("symbol", "DEMO"), tf,
                        req.get("params"), _config(req, tf), int(req.get("warmup_bars", 300)),
                        emit=emit, tick_speed=float(req.get("tick_speed", 0.25)),
-                       execution=str(req.get("execution", "paper")))
+                       execution=str(req.get("execution", "paper")), exchange=d.get("exchange") or None)
     sess.run(req.get("max_bars"), req.get("max_seconds"))
     return {}
+
+
+def cmd_ibkr_resolve(req: dict) -> dict:
+    """{symbol, exchange?, gateway?} -> the IBKR contract (conid, EXCHANGE:SYMBOL:CONID)."""
+    from quant_studio import ibkr as _ib
+    try:
+        _ib.set_gateway(req.get("gateway"))
+        return _ib.resolve(req.get("symbol", ""), req.get("exchange") or None)
+    except _ib.IBKRError as exc:
+        raise qdata.DataError(str(exc)) from exc
 
 
 COMMANDS = {
     "workspace": cmd_workspace, "backtest": cmd_backtest, "optimize": cmd_optimize,
     "walkforward": cmd_walkforward, "montecarlo": cmd_montecarlo, "indicator": cmd_indicator,
-    "import": cmd_import, "live": cmd_live, "inspect": cmd_inspect,
+    "import": cmd_import, "live": cmd_live, "inspect": cmd_inspect, "ibkr_resolve": cmd_ibkr_resolve,
 }
 
 
@@ -240,7 +253,9 @@ def main(argv=None) -> int:
     except Exception as exc:  # noqa: BLE001 - everything becomes a JSON error
         tb = traceback.format_exc(limit=6)
         sys.stderr.write(tb)
-        _out({"ok": False, "error": f"{type(exc).__name__}: {exc}", "traceback": tb})
+        # data problems (no gateway, unknown symbol, missing key) are user-facing as they are
+        msg = str(exc) if isinstance(exc, qdata.DataError) else f"{type(exc).__name__}: {exc}"
+        _out({"ok": False, "error": msg, "traceback": tb})
         return 1
     finally:
         sys.stdout = _REAL_STDOUT

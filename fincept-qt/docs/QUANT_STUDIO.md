@@ -190,8 +190,24 @@ A decision can therefore never trade at a price it has already seen.
 | Local data library | any CSV or Parquet with a timestamp and OHLC(V) columns; **Import data** fills it from another source |
 | Yahoo Finance | needs `yfinance` (`pip install yfinance`); live mode polls 1-minute bars |
 | LSE Data | London Strategic Edge market data through the `lse-data` client (`pip install "lse-data[frames]"`), keyed by `LSE_API_KEY` |
+| Interactive Brokers | real-time and historical prices from IBKR's Client Portal Gateway on this computer; no key (see below) |
 
 For LSE Data, add your key in **Settings › Credentials** as *LSE Data (London Strategic Edge)*. Symbols use the catalogue spelling: `AAPL`, `EUR_USD`, `BTCUSDT`, `ESZ6`.
+
+### Interactive Brokers
+
+Fincept and Quant Studio talk to IBKR through IBKR's **Client Portal Gateway**, a small program from IBKR that runs on your computer (it needs Java).
+
+1. Start the gateway and log in at `https://localhost:5000` in your browser. Log in with your **paper** username to trade paper money, or your real one for real money: the gateway login decides, not Fincept.
+2. In **Accounts**, add **IBKR** with your account ID (`U…`, or `DU…` for paper) and the gateway URL. Set the account to LIVE in Equity Trading so its orders go to the gateway; Fincept's own PAPER mode never reaches IBKR.
+3. In Quant Studio pick **Interactive Brokers** as the source. Quant Studio uses the gateway URL of the IBKR account picked under LIVE EXECUTION, else of your first IBKR account, else `https://localhost:5000`.
+
+Symbols can be written `RY.TO` (Yahoo style: `.TO` TSX, `.V` TSX Venture), `TSX:RY`, or `RY` with the **Exchange** under LIVE EXECUTION. A symbol listed in more than one place (RY trades on TSX and NYSE) needs the exchange; the error lists the choices.
+
+- **History:** the most recent ~1,000 bars of the timeframe IBKR returns per request (about 2 days of 1m bars, 3 years of daily), regular trading hours. For longer backtests use Yahoo, or **Import data** repeatedly into the library.
+- **Live:** the last price is read once a second; quotes marked as a previous close (market shut) are skipped. Real-time prices need IBKR market-data subscriptions on your account; without them IBKR sends delayed data or none.
+- **Contract lookup:** IBKR orders need IBKR's contract id. When the execution account is IBKR and the broker symbol has none, **Go live** looks it up through the gateway, shows the company name in the confirmation, and sends orders as `TSX:RY:<conid>`. You can also type `EXCHANGE:SYMBOL:CONID` yourself.
+- Only a gateway on this computer (`localhost`, `127.0.0.1`) is accepted, because its certificate is self-signed and is not verified.
 
 Quant Studio runs your code in a Python process that receives only `LSE_API_KEY`. No other stored credential reaches strategy code.
 
@@ -215,7 +231,7 @@ Pick any account connected in **Accounts**: the built-in paper account, a broker
 
 | Field | Meaning |
 |---|---|
-| Broker sym | The broker's symbol, when it differs from the data feed's (e.g. data `AAPL` from Yahoo, broker `AAPL`; data `RELIANCE.NS`, broker `RELIANCE`). Empty uses the data symbol. |
+| Broker sym | The broker's symbol, when it differs from the data feed's (e.g. data `RELIANCE.NS`, broker `RELIANCE`). Empty uses the data symbol. For IBKR the contract id is looked up for you. |
 | Exchange | The broker exchange for the order (the broker's own list, or type one). |
 | Product | Intraday, Delivery, Margin or MTF. |
 | Max pos | **Required.** The most units this run may hold, long or short. The strategy sizes from **Capital** as usual and is capped to this. |
@@ -250,7 +266,7 @@ The Live tab shows two tables:
 **Limits to know before trading real money:**
 
 - Stops and targets are market orders sent by the terminal. Nothing rests at the broker. If the terminal, the data feed or the network stops, so does protection, and the position stays open until you close it (here, in the broker's own app, or with the terminal's kill switch).
-- Signals come from the data feed you picked (LSE Data or Yahoo), not from the broker's own quotes. Fills can differ from the prices the strategy saw, so watch the gap between the two tables.
+- Signals come from the data feed you picked. With IBKR as both source and account, signals and fills come from the same broker; with any other pairing fills can differ from the prices the strategy saw, so watch the gap between the two tables.
 - Yahoo prices are delayed. For real money, use a real-time feed.
 
 ## Running the engine without the terminal

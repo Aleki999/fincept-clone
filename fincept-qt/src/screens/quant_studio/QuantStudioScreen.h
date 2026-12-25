@@ -116,6 +116,8 @@ class QuantStudioScreen : public QWidget, public IStatefulScreen {
     void reload_exec_accounts();
     void on_exec_account_changed();
     bool confirm_broker_run(const services::QsExecConfig& cfg, const QString& account_label, bool live);
+    void begin_broker_live(QJsonObject req, const services::QsExecConfig& cfg, bool live);
+    void launch_live(const QJsonObject& req, bool to_broker);
     void stop_live_with_prompt();
     void on_exec_order(const QJsonObject& ev);
     void update_exec_status();

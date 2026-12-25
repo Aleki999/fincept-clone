@@ -201,6 +201,12 @@ QWidget* QuantStudioScreen::build_toolbar() {
     source_->addItem(tr("Local data library"), QStringLiteral("csv"));
     source_->addItem(tr("Yahoo Finance"), QStringLiteral("yahoo"));
     source_->addItem(tr("LSE Data"), QStringLiteral("lse"));
+    source_->addItem(tr("Interactive Brokers"), QStringLiteral("ibkr"));
+    source_->setItemData(source_->count() - 1,
+                         tr("Real-time and historical prices from IBKR's Client Portal Gateway on this computer "
+                            "(log in to it first). Symbols: RY.TO, TSX:RY, or RY with the Exchange under LIVE "
+                            "EXECUTION."),
+                         Qt::ToolTipRole);
     source_->setToolTip(tr("Where bars come from. LSE Data needs an LSE_API_KEY in Settings › Credentials."));
     r1->addWidget(small_label(tr("Source"), bar));
     r1->addWidget(source_);

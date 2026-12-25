@@ -10,6 +10,8 @@ Sources
   yahoo      Yahoo Finance through ``yfinance`` (optional dependency)
   lse        London Strategic Edge market data through the ``lse-data`` client
              (optional dependency, needs ``LSE_API_KEY``)
+  ibkr       Interactive Brokers through the local Client Portal Gateway
+             (see ``quant_studio.ibkr``; no key, log in to the gateway)
 
 Live feeds (``live_feed``) yield ticks as dicts with ``ts`` and ``price``
 (``bid``/``ask``/``volume`` when the source has them).
@@ -214,8 +216,20 @@ def lse(symbol: str, timeframe: str = "1d", start: Optional[str] = None,
     return _clip(normalize(raw), start, end)
 
 
+def ibkr(symbol: str, timeframe: str = "1d", start: Optional[str] = None,
+         end: Optional[str] = None, gateway: Optional[str] = None, exchange: Optional[str] = None,
+         **_) -> pd.DataFrame:
+    """Bars from Interactive Brokers (the most recent ~1000 of the timeframe)."""
+    from quant_studio import ibkr as _ib
+    try:
+        _ib.set_gateway(gateway)
+        return _clip(normalize(_ib.history(symbol, timeframe, exchange)), start, end)
+    except _ib.IBKRError as exc:
+        raise DataError(str(exc)) from exc
+
+
 SOURCES: Dict[str, Callable[..., pd.DataFrame]] = {
-    "synthetic": synthetic, "csv": csv_source, "yahoo": yahoo, "lse": lse,
+    "synthetic": synthetic, "csv": csv_source, "yahoo": yahoo, "lse": lse, "ibkr": ibkr,
 }
 
 SOURCE_INFO = [
@@ -223,6 +237,7 @@ SOURCE_INFO = [
     {"id": "csv", "label": "Local data library", "live": False, "needs": None},
     {"id": "yahoo", "label": "Yahoo Finance", "live": True, "needs": "yfinance"},
     {"id": "lse", "label": "LSE Data", "live": True, "needs": "lse-data + LSE_API_KEY"},
+    {"id": "ibkr", "label": "Interactive Brokers", "live": True, "needs": "IBKR Client Portal Gateway, logged in"},
 ]
 
 
@@ -267,7 +282,7 @@ def library_index() -> List[dict]:
 # ── live feeds ───────────────────────────────────────────────────────────────
 
 def live_feed(source: str, symbol: str, timeframe: str = "1m", poll_seconds: float = 5.0,
-              speed: float = 0.0) -> Iterator[dict]:
+              speed: float = 0.0, exchange: Optional[str] = None) -> Iterator[dict]:
     """Yield ticks forever (until the consumer stops iterating).
 
     ``speed`` applies to the synthetic source only: seconds to sleep between
@@ -279,6 +294,12 @@ def live_feed(source: str, symbol: str, timeframe: str = "1m", poll_seconds: flo
         yield from _poll_ticks(lambda: yahoo(symbol, "1m"), poll_seconds)
     elif source == "synthetic":
         yield from _synthetic_ticks(symbol, timeframe, speed)
+    elif source == "ibkr":
+        from quant_studio import ibkr as _ib
+        try:
+            yield from _ib.ticks(symbol, exchange, poll_seconds=1.0)
+        except _ib.IBKRError as exc:
+            raise DataError(str(exc)) from exc
     else:
         raise DataError(f"source '{source}' has no live feed")
 

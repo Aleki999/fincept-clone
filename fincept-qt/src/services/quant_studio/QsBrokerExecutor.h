@@ -71,7 +71,25 @@ struct QsExecConfig {
     int max_orders = 50;     // halt after this many orders in one run
     bool fractional = false; // false: whole units only
     QString strategy;        // class name, for the order source / audit trail
+    QString instrument_name; // shown in the confirmation (e.g. from an IBKR contract lookup)
 };
+
+/// PURE: the plain ticker inside a broker symbol ("TSX:RY:1234" -> "RY", "AAPL" -> "AAPL").
+inline QString qs_bare_symbol(const QString& broker_symbol) {
+    const QStringList parts = broker_symbol.split(QLatin1Char(':'));
+    return (parts.size() >= 2 ? parts.at(1) : parts.at(0)).trimmed().toUpper();
+}
+
+/// PURE: an IBKR order needs the contract id: "EXCHANGE:SYMBOL:CONID".
+inline bool qs_ibkr_needs_conid(const QString& broker_id, const QString& broker_symbol) {
+    if (broker_id != QLatin1String("ibkr"))
+        return false;
+    const QStringList parts = broker_symbol.split(QLatin1Char(':'));
+    bool numeric = false;
+    if (parts.size() >= 3)
+        parts.at(2).toLongLong(&numeric);
+    return !numeric;
+}
 
 class QsBrokerExecutor : public QObject {
     Q_OBJECT
@@ -87,6 +105,9 @@ class QsBrokerExecutor : public QObject {
     };
     /// Active broker accounts plus the built-in paper account. GUI thread.
     static QVector<AccountChoice> accounts();
+    /// The Client Portal Gateway address stored on an IBKR account; with no id, the first
+    /// active IBKR account's; "https://localhost:5000" when none is set.
+    static QString ibkr_gateway(const QString& account_id = {});
 
     explicit QsBrokerExecutor(QObject* parent = nullptr);
     ~QsBrokerExecutor() override;

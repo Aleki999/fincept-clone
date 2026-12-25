@@ -58,7 +58,7 @@ class LiveSession:
                  warmup_bars: int = 300, window: int = 2000,
                  emit: Callable[[dict], None] = _default_emit,
                  tick_every: float = 1.0, feed=None, tick_speed: float = 0.25,
-                 execution: str = "paper"):
+                 execution: str = "paper", exchange: Optional[str] = None):
         self.cls = strategy_cls
         self.source, self.symbol, self.timeframe = source, symbol, timeframe
         self.params = params
@@ -72,6 +72,7 @@ class LiveSession:
         if execution not in ("paper", "broker"):
             raise ValueError(f"unknown execution mode {execution!r} (paper or broker)")
         self.execution = execution
+        self.exchange = exchange       # disambiguates the symbol for sources that need it (ibkr)
         self._target = 0.0             # last target announced to the terminal
         self._stop = False
         self.engine: Optional[Engine] = None
@@ -85,7 +86,7 @@ class LiveSession:
             if self.source == "synthetic":
                 df = qdata.synthetic(self.symbol, self.timeframe, bars=self.warmup_bars)
             else:
-                df = qdata.load(self.source, self.symbol, self.timeframe)
+                df = qdata.load(self.source, self.symbol, self.timeframe, exchange=self.exchange)
             return df.iloc[-self.warmup_bars:]
         except Exception as exc:  # noqa: BLE001 - live can start cold
             self.emit({"type": "status", "msg": f"no warm-up history ({exc}); starting cold"})
@@ -184,7 +185,8 @@ class LiveSession:
         self._warm_up()
         builder = qdata.BarBuilder(self.timeframe)
         feed = self._feed or qdata.live_feed(self.source, self.symbol, self.timeframe,
-                                              speed=self.tick_speed if self.source == "synthetic" else 0.0)
+                                              speed=self.tick_speed if self.source == "synthetic" else 0.0,
+                                              exchange=self.exchange)
         last_tick_emit = 0.0
         bars_done = 0
         t0 = time.monotonic()

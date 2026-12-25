@@ -133,6 +133,14 @@ QJsonObject QuantStudioScreen::base_request(const QString& cmd) const {
         data.insert("start", start_->text().trimmed());
     if (!end_->text().trimmed().isEmpty())
         data.insert("end", end_->text().trimmed());
+    if (source_->currentData().toString() == QLatin1String("ibkr")) {
+        // the gateway of the IBKR account picked for execution, else of the first IBKR account
+        const bool exec_ibkr = exec_account_->currentData(Qt::UserRole + 4).toString() == QLatin1String("ibkr");
+        data.insert("gateway", services::QsBrokerExecutor::ibkr_gateway(
+                                   exec_ibkr ? exec_account_->currentData().toString() : QString()));
+        if (exec_ibkr && !exec_exchange_->currentText().trimmed().isEmpty())
+            data.insert("exchange", exec_exchange_->currentText().trimmed());
+    }
     QJsonObject cfg{{"capital", capital_->value()},
                     {"commission_pct", commission_bps_->value() / 1e4},
                     {"slippage_bps", slippage_bps_->value()},
@@ -734,7 +742,7 @@ void QuantStudioScreen::toggle_live() {
     }
     const QString src = source_->currentData().toString();
     if (src == QLatin1String("csv")) {
-        show_error(tr("The local data library has no live feed. Pick LSE Data, Yahoo or Synthetic."));
+        show_error(tr("The local data library has no live feed. Pick Interactive Brokers, LSE Data, Yahoo or Synthetic."));
         return;
     }
     stash_params();
@@ -764,8 +772,8 @@ void QuantStudioScreen::toggle_live() {
     if (to_broker) {
         const bool live = exec_account_->currentData(Qt::UserRole + 1).toBool();
         if (src == QLatin1String("synthetic") && live) {
-            show_error(tr("Synthetic prices are made up: they cannot drive a LIVE account. Pick LSE Data or Yahoo, or "
-                          "use a PAPER account."));
+            show_error(tr("Synthetic prices are made up: they cannot drive a LIVE account. Pick Interactive Brokers, "
+                          "LSE Data or Yahoo, or use a PAPER account."));
             return;
         }
         services::QsExecConfig cfg;
@@ -781,21 +789,60 @@ void QuantStudioScreen::toggle_live() {
             show_error(tr("Set Max pos under LIVE EXECUTION: it caps what this run can hold at the broker."));
             return;
         }
-        if (!confirm_broker_run(cfg, exec_account_->currentText(), live))
-            return;
-        QString err;
-        if (!exec_->start(cfg, &err)) {
-            show_error(err);
+        const QString broker_id = exec_account_->currentData(Qt::UserRole + 4).toString();
+        if (services::qs_ibkr_needs_conid(broker_id, cfg.symbol)) {
+            // IBKR orders carry the contract id: look it up through the account's gateway first
+            QJsonObject look{{"cmd", "ibkr_resolve"},
+                             {"symbol", cfg.symbol},
+                             {"exchange", cfg.exchange},
+                             {"gateway", services::QsBrokerExecutor::ibkr_gateway(account_id)}};
+            live_btn_->setEnabled(false);
+            live_btn_->setText(tr("Looking up…"));
+            status_->setText(tr("Looking up %1 at IBKR…").arg(cfg.symbol));
+            client_->request(look, [this, req, cfg, live](bool ok, const QJsonObject& res, const QString& error) {
+                live_btn_->setEnabled(true);
+                live_btn_->setText(tr("● Go live"));
+                if (!ok) {
+                    show_error(tr("IBKR contract lookup failed: %1").arg(error));
+                    return;
+                }
+                services::QsExecConfig resolved = cfg;
+                resolved.symbol = res.value("broker_symbol").toString();
+                resolved.instrument_name = res.value("name").toString();
+                log(tr("IBKR: %1 on %2 is contract %3 (%4)")
+                        .arg(res.value("symbol").toString(), res.value("exchange").toString(),
+                             QString::number(res.value("conid").toInteger()), resolved.instrument_name));
+                status_->clear();
+                begin_broker_live(req, resolved, live);
+            }, {}, 60 * 1000);
             return;
         }
-        req.insert("execution", QStringLiteral("broker"));
-        QJsonObject c = req.value("config").toObject();
-        c.insert("fractional", cfg.fractional); // the shadow account sizes in units the broker takes
-        req.insert("config", c);
-        live_orders_->setRowCount(0);
-    } else {
-        exec_->forget();
+        begin_broker_live(req, cfg, live);
+        return;
     }
+    exec_->forget();
+    launch_live(req, false);
+}
+
+void QuantStudioScreen::begin_broker_live(QJsonObject req, const services::QsExecConfig& cfg, bool live) {
+    if (client_->live_running())
+        return; // something started meanwhile
+    if (!confirm_broker_run(cfg, exec_account_->currentText(), live))
+        return;
+    QString err;
+    if (!exec_->start(cfg, &err)) {
+        show_error(err);
+        return;
+    }
+    req.insert("execution", QStringLiteral("broker"));
+    QJsonObject c = req.value("config").toObject();
+    c.insert("fractional", cfg.fractional); // the shadow account sizes in units the broker takes
+    req.insert("config", c);
+    live_orders_->setRowCount(0);
+    launch_live(req, true);
+}
+
+void QuantStudioScreen::launch_live(const QJsonObject& req, bool to_broker) {
     broker_run_ = to_broker;
     stopping_ = false;
     reset_live_view();
@@ -807,10 +854,10 @@ void QuantStudioScreen::toggle_live() {
     log(tr("Live session started: %1 %2 %3 → %4")
             .arg(QFileInfo(current_path()).fileName(), symbol_->text(), timeframe_->currentText(),
                  to_broker ? exec_account_->currentText() : tr("local simulation")));
-    update_exec_status();
     client_->start_live(
         req, [this](const QJsonObject& ev) { on_live_event(ev); },
         [this](const QString& reason) { on_live_finished(reason); });
+    update_exec_status(); // after start: the status reads "running" only once the session exists
 }
 
 bool QuantStudioScreen::confirm_broker_run(const services::QsExecConfig& cfg, const QString& account_label,
@@ -818,7 +865,7 @@ bool QuantStudioScreen::confirm_broker_run(const services::QsExecConfig& cfg, co
     const QString what =
         tr("<p>Strategy <b>%1</b> will send <b>%2</b> market orders to <b>%3</b>.</p>"
            "<table>"
-           "<tr><td>Instrument</td><td><b>%4</b> %5 · %6</td></tr>"
+           "<tr><td>Instrument</td><td><b>%4</b> %5 · %6%13</td></tr>"
            "<tr><td>Signals from</td><td>%7 %8 %9</td></tr>"
            "<tr><td>Max position</td><td><b>%10</b> units, long or short%11</td></tr>"
            "<tr><td>Max orders</td><td>%12 for this run</td></tr>"
@@ -831,7 +878,9 @@ bool QuantStudioScreen::confirm_broker_run(const services::QsExecConfig& cfg, co
                  source_->currentText(), symbol_->text().toHtmlEscaped(), timeframe_->currentText(),
                  QString::number(cfg.max_position, 'g', 10),
                  allow_short_->isChecked() ? QString() : tr(" (shorts off: long only)"))
-            .arg(cfg.max_orders);
+            .arg(cfg.max_orders)
+            .arg(cfg.instrument_name.isEmpty() ? QString()
+                                               : QStringLiteral("<br>") + cfg.instrument_name.toHtmlEscaped());
     QMessageBox box(live ? QMessageBox::Warning : QMessageBox::Question,
                     live ? tr("Trade with real money?") : tr("Start broker paper run?"), what, QMessageBox::NoButton,
                     this);
@@ -889,6 +938,7 @@ void QuantStudioScreen::reload_exec_accounts() {
         exec_account_->setItemData(i, a.live, Qt::UserRole + 1);
         exec_account_->setItemData(i, a.exchanges, Qt::UserRole + 2);
         exec_account_->setItemData(i, a.default_exchange, Qt::UserRole + 3);
+        exec_account_->setItemData(i, a.broker_id, Qt::UserRole + 4);
         if (a.live)
             exec_account_->setItemData(i, QColor(ui::colors::NEGATIVE), Qt::ForegroundRole);
     }

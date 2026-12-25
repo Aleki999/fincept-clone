@@ -125,6 +125,25 @@ QVector<QsBrokerExecutor::AccountChoice> QsBrokerExecutor::accounts() {
     return out;
 }
 
+QString QsBrokerExecutor::ibkr_gateway(const QString& account_id) {
+    auto& am = trading::AccountManager::instance();
+    QString id = account_id;
+    if (id.isEmpty())
+        for (const auto& a : am.active_accounts())
+            if (a.broker_id == QLatin1String("ibkr")) {
+                id = a.account_id;
+                break;
+            }
+    if (!id.isEmpty() && am.get_account(id).broker_id == QLatin1String("ibkr")) {
+        // IBKRBroker keeps the gateway URL as the session's access token, the entered one as api_secret
+        const auto creds = am.load_credentials(id);
+        for (const QString& v : {creds.access_token, creds.api_secret})
+            if (v.startsWith(QLatin1String("http")))
+                return v.trimmed();
+    }
+    return QStringLiteral("https://localhost:5000");
+}
+
 // ── lifecycle ───────────────────────────────────────────────────────────────
 
 QsBrokerExecutor::QsBrokerExecutor(QObject* parent) : QObject(parent) {
@@ -164,6 +183,9 @@ bool QsBrokerExecutor::start(const QsExecConfig& cfg, QString* error) {
         return fail(tr("Set a max position above zero: it caps what the strategy can hold at the broker."));
     if (cfg.max_orders < 1)
         return fail(tr("Set max orders per run to at least 1."));
+    if (qs_ibkr_needs_conid(trading::AccountManager::instance().get_account(cfg.account_id).broker_id, cfg.symbol))
+        return fail(tr("IBKR orders need the contract id: broker symbol EXCHANGE:SYMBOL:CONID (Go live looks it "
+                       "up for you)."));
     if (cfg.product == trading::ProductType::CoverOrder || cfg.product == trading::ProductType::BracketOrder)
         return fail(tr("Cover and bracket products are not supported: use Intraday, Delivery, Margin or MTF."));
 
@@ -219,8 +241,10 @@ bool QsBrokerExecutor::start(const QsExecConfig& cfg, QString* error) {
             double existing = 0;
             QString err;
             if (resp.success && resp.data.has_value()) {
+                // brokers report the plain ticker, or the same EXCHANGE:SYMBOL[:id] form we send
                 for (const auto& p : *resp.data)
-                    if (p.symbol.compare(symbol, Qt::CaseInsensitive) == 0)
+                    if (p.symbol.compare(symbol, Qt::CaseInsensitive) == 0 ||
+                        qs_bare_symbol(p.symbol) == qs_bare_symbol(symbol))
                         existing += p.quantity;
             } else {
                 err = resp.error;
@@ -235,7 +259,7 @@ bool QsBrokerExecutor::start(const QsExecConfig& cfg, QString* error) {
                     else if (existing != 0)
                         emit self->log(tr("The account already holds %1 %2. Quant Studio leaves it alone: it trades "
                                           "and flattens only its own quantity on top.")
-                                           .arg(fmt_qty(existing), self->cfg_.symbol),
+                                           .arg(fmt_qty(existing), qs_bare_symbol(self->cfg_.symbol)),
                                        false);
                 },
                 Qt::QueuedConnection);
