@@ -32,6 +32,7 @@ import pandas as pd
 from quant_studio import paths
 
 COLUMNS = ["open", "high", "low", "close", "volume"]
+OPTIONAL_COLUMNS = ["carry"]
 
 TIMEFRAMES: Dict[str, pd.Timedelta] = {
     "1m": pd.Timedelta(minutes=1), "5m": pd.Timedelta(minutes=5),
@@ -88,7 +89,9 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
             df[c] = df["close"]
     if "volume" not in df.columns:
         df["volume"] = 0.0
-    df = df[COLUMNS].apply(pd.to_numeric, errors="coerce").astype(float)
+    # optional extras a CSV may carry: ``carry`` = annual % a long position earns (forex swap)
+    keep = COLUMNS + [c for c in OPTIONAL_COLUMNS if c in df.columns]
+    df = df[keep].apply(pd.to_numeric, errors="coerce").astype(float)
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df.dropna(subset=["close"])
     if len(df) == 0:
@@ -257,8 +260,9 @@ def load(source: str, symbol: str, timeframe: str = "1d", start: Optional[str] =
 
 def resample(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     rule = TIMEFRAMES[timeframe]
-    out = df.resample(rule, label="left", closed="left").agg(
-        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+    how = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    how.update({c: "last" for c in OPTIONAL_COLUMNS if c in df.columns})
+    out = df.resample(rule, label="left", closed="left").agg(how)
     return out.dropna(subset=["close"])
 
 

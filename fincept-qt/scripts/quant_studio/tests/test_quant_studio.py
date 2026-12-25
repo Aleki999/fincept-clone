@@ -541,3 +541,44 @@ def test_cli_ibkr_resolve_and_backtest(tmp_path, fake_gw):
     bad = json.loads(_cli({"cmd": "ibkr_resolve", "symbol": "RY", "gateway": "https://evil.example:5000"},
                           tmp_path).stdout)
     assert not bad["ok"] and "localhost" in bad["error"]
+
+
+# ── financing (forex swap) ───────────────────────────────────────────────────
+
+class _HoldLong(Strategy):
+    params = {"short": False}
+
+    def next(self):
+        if self.i == 0:
+            (self.sell if self.p.short else self.buy)(size=10)
+
+
+def _flat_bars(days=366, carry=5.0):
+    idx = pd.date_range("2024-01-01", periods=days, freq="D")
+    df = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 0.0}, index=idx)
+    df["carry"] = carry
+    return df
+
+
+def test_financing_accrues_by_calendar_time():
+    cfg = Config(slippage_bps=0, commission_pct=0, close_at_end=False)
+    r = run_backtest(_flat_bars(), _HoldLong, None, cfg)
+    # 10 units x 100 x 5% over the 364 days held after the bar-1 fill
+    assert r.stats["financing"] == pytest.approx(1000 * 0.05 * 364 / 365, abs=0.01)
+    assert r.equity.iloc[-1] == pytest.approx(100_000 + r.stats["financing"], abs=0.01)
+    short = run_backtest(_flat_bars(), _HoldLong, {"short": True}, cfg)
+    assert short.stats["financing"] == pytest.approx(-r.stats["financing"])
+
+
+def test_financing_markup_and_no_carry_column():
+    cfg = Config(slippage_bps=0, commission_pct=0, close_at_end=False, financing_markup_pct=1.0)
+    r = run_backtest(_flat_bars(carry=0.0), _HoldLong, None, cfg)
+    assert r.stats["financing"] == pytest.approx(-1000 * 0.01 * 364 / 365, abs=0.01)
+    plain = run_backtest(_flat_bars().drop(columns="carry"), _HoldLong, None, cfg)
+    assert "financing" not in plain.stats and plain.equity.iloc[-1] == pytest.approx(100_000)
+
+
+def test_normalize_and_resample_keep_carry():
+    df = qdata.normalize(_flat_bars(10).reset_index().rename(columns={"index": "date"}))
+    assert "carry" in df.columns
+    assert "carry" in qdata.resample(df, "1w").columns

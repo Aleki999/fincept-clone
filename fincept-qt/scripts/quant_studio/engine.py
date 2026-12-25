@@ -35,6 +35,11 @@ class Config:
     fractional: bool = True             # False: quantities rounded down to whole units
     default_pct: float = 1.0            # equity fraction used when buy()/sell() get no size
     close_at_end: bool = True           # flatten at the last close so the final trade is counted
+    # Financing (forex swap, CFD funding): only when the data has a ``carry`` column, the
+    # annual % a LONG position earns (negative: pays), e.g. base minus quote interest rate.
+    # Accrued on the position held over each bar gap, by calendar time; shorts get the
+    # opposite. The broker's markup (annual %) is charged on any open position.
+    financing_markup_pct: float = 0.0
     periods_per_year: int = 252
 
     @classmethod
@@ -48,6 +53,7 @@ class Broker:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.cash = float(cfg.capital)
+        self.financing = 0.0             # total financing credited (+) or charged (-)
         self.position = Position(self)
         self.pending: List[Order] = []
         self.fills: List[dict] = []
@@ -192,6 +198,16 @@ class Broker:
             elif pos.tp is not None and l <= pos.tp:
                 self._fill(-pos.qty, min(o, pos.tp), ts, bar, "take_profit")
 
+    def accrue(self, carry_pct: float, price: float, years: float) -> None:
+        """Credit/charge financing on the open position over ``years`` at ``price``."""
+        q = self.position.qty
+        if not q or years <= 0 or not math.isfinite(price):
+            return
+        rate = (carry_pct if math.isfinite(carry_pct) else 0.0) / 100.0
+        amt = q * price * rate * years - abs(q) * price * self.cfg.financing_markup_pct / 100.0 * years
+        self.cash += amt
+        self.financing += amt
+
     def mark(self, close: float) -> float:
         self.equity = self.cash + self.position.qty * close
         return self.equity
@@ -213,10 +229,18 @@ class Engine:
         self._h = data["high"].to_numpy(float)
         self._l = data["low"].to_numpy(float)
         self._c = data["close"].to_numpy(float)
+        self._load_carry(data)
+
+    def _load_carry(self, data: pd.DataFrame) -> None:
+        self._carry = data["carry"].to_numpy(float) if "carry" in data.columns else None
 
     def step(self, i: int) -> None:
         ts = self.data.index[i]
         b = self.broker
+        if self._carry is not None and i > 0 and b.position.qty:
+            # the position carried from the previous close to this bar
+            gap = (ts - self.data.index[i - 1]).total_seconds() / (365.0 * 86400.0)
+            b.accrue(self._carry[i - 1], self._c[i - 1], gap)
         if b.pending:
             b.process_orders(i, ts, self._o[i])
         b.check_brackets(i, ts, self._o[i], self._h[i], self._l[i])
@@ -245,6 +269,7 @@ class Engine:
         self._h = data["high"].to_numpy(float)
         self._l = data["low"].to_numpy(float)
         self._c = data["close"].to_numpy(float)
+        self._load_carry(data)
         self.strategy._set_data(data)
         self.strategy.init()
 
@@ -262,6 +287,8 @@ class Result:
         self.stats = metrics.compute(self.equity, self.trades, self.position,
                                      engine.cfg.capital, engine.cfg.periods_per_year,
                                      benchmark=engine.data["close"].iloc[: len(idx)])
+        if "carry" in engine.data.columns:
+            self.stats["financing"] = round(float(engine.broker.financing), 2)
 
     def to_json(self, include_series: bool = True, max_points: int = 4000) -> dict:
         s = self.engine.strategy

@@ -164,6 +164,10 @@ A decision can therefore never trade at a price it has already seen.
 
 **Trades** lists every trade with its maximum adverse and favourable excursion (MAE and MFE).
 
+### Financing (forex swap)
+
+If the bars have a `carry` column, open positions earn or pay interest every bar, the way a forex broker's overnight swap does. `carry` is the annual % a **long** position earns: the base currency's interest rate minus the quote currency's (EURUSD with euro rates at 2% and dollar rates at 4% has carry -2). Shorts get the opposite. Interest accrues by calendar time, so a position held over a weekend earns three days. `financing_markup_pct` in the config charges the broker's markup (annual %) on any open position. The total appears in the statistics as **financing**; it is in the equity curve but not in each trade's P&L. A CSV in the data library can include the column.
+
 ## Robustness
 
 - **Optimize** sweeps the ranges in the Parameters panel's *Sweep* column:
@@ -187,7 +191,7 @@ A decision can therefore never trade at a price it has already seen.
 | Source | Notes |
 |---|---|
 | Synthetic | deterministic random walk per symbol, works offline; also has a live feed |
-| Local data library | any CSV or Parquet with a timestamp and OHLC(V) columns; **Import data** fills it from another source |
+| Local data library | any CSV or Parquet with a timestamp and OHLC(V) columns, plus an optional `carry` column (see Financing); **Import data** fills it from another source |
 | Yahoo Finance | needs `yfinance` (`pip install yfinance`); live mode polls 1-minute bars |
 | LSE Data | London Strategic Edge market data through the `lse-data` client (`pip install "lse-data[frames]"`), keyed by `LSE_API_KEY` |
 | Interactive Brokers | real-time and historical prices from IBKR's Client Portal Gateway on this computer; no key (see below) |
