@@ -306,10 +306,17 @@ def test_cli_workspace_seeds_templates(tmp_path):
 
 def test_templates_all_run(tmp_path):
     _cli({"cmd": "workspace"}, tmp_path)
+    # bars with an interest-rate differential, through the data library (CSV) path
+    fx = qdata.synthetic("FX", "1d", bars=800)
+    fx["carry"] = np.where(np.arange(len(fx)) < 400, 2.5, -2.5)
+    fx.to_csv(tmp_path / "data" / "FX_1d.csv", index_label="timestamp")
     for f in sorted((tmp_path / "strategies").glob("*.py")):
-        out = json.loads(_cli({"cmd": "backtest", "path": str(f),
-                               "data": {"source": "synthetic", "symbol": "T"}}, tmp_path).stdout)
+        needs_carry = "carry" in f.read_text() and "'carry' column" in f.read_text()
+        data = {"source": "csv", "symbol": "FX"} if needs_carry else {"source": "synthetic", "symbol": "T"}
+        out = json.loads(_cli({"cmd": "backtest", "path": str(f), "data": data}, tmp_path).stdout)
         assert out["ok"], (f.name, out.get("error"))
+        if needs_carry:
+            assert out["stats"]["financing"] != 0 and out["stats"]["trades"] > 0, f.name
 
 
 def test_cli_live_streams_events(tmp_path):
